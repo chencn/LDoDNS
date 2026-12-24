@@ -34,8 +34,8 @@ use ldodns_core::paths::AppPaths;
 use ldodns_core::runtime_log;
 use ldodns_core::state;
 use ldodns_platform::{
-    flush_dns_cache, install_ca, is_current_executable_process, spawn_detached, terminate_process,
-    terminate_process_force, uninstall_ca,
+    configure_git_schannel_hosts, flush_dns_cache, install_ca, is_current_executable_process,
+    spawn_detached, terminate_process, terminate_process_force, uninstall_ca,
 };
 use ldodns_plugin::apply_enabled_default;
 use ldodns_proxy::run_proxy;
@@ -66,6 +66,37 @@ fn load_effective_config(paths: &AppPaths) -> Result<AppConfig> {
     Ok(config)
 }
 
+/// 让 Git 信任 LDoDNS 根证书：对插件接管的中继域名启用 schannel 后端。
+/// Git 配置失败只记录日志，不阻断代理启动。
+fn configure_plugin_git_trust(config: &AppConfig, paths: &AppPaths) {
+    let Some(relay) = &config.plugin_relay else {
+        return;
+    };
+    let mut hosts: Vec<String> = relay
+        .path_hosts
+        .iter()
+        .chain(relay.hosts.iter())
+        .cloned()
+        .collect();
+    hosts.sort();
+    hosts.dedup();
+    if hosts.is_empty() {
+        return;
+    }
+    match configure_git_schannel_hosts(&hosts) {
+        Ok(configured) => log_info(
+            paths,
+            "git",
+            &format!("已为 {configured} 个插件域名启用 Git schannel 证书后端"),
+        ),
+        Err(error) => log_error(
+            paths,
+            "git",
+            &format!("配置 Git 证书后端失败（不影响代理启动）：{error:#}"),
+        ),
+    }
+}
+
 pub fn resolve_paths(config_override: Option<PathBuf>) -> Result<AppPaths> {
     let paths = AppPaths::resolve(config_override)?;
     paths.ensure_layout()?;
@@ -89,6 +120,7 @@ pub fn setup(config_path: Option<PathBuf>) -> Result<()> {
         ensure_loopback_alias(&config)?;
         let bundle = ensure_bundle(&config, &paths.cert_dir)?;
         install_ca(&bundle.ca_cert_path, &config.ca_common_name)?;
+        configure_plugin_git_trust(&config, &paths);
         apply_hosts(&config, &paths)?;
         let _ = flush_dns_cache();
         state::mark_stopped(&paths, "系统加速环境已准备")?;
@@ -109,6 +141,7 @@ pub fn prepare_certificate(config_path: Option<PathBuf>) -> Result<()> {
         let config = load_effective_config(&paths)?;
         let bundle = ensure_bundle(&config, &paths.cert_dir)?;
         install_ca(&bundle.ca_cert_path, &config.ca_common_name)?;
+        configure_plugin_git_trust(&config, &paths);
         Ok(())
     })();
     match &result {
@@ -140,6 +173,7 @@ pub async fn run_foreground(config_path: Option<PathBuf>, with_setup: bool) -> R
     };
     if with_setup {
         install_ca(&bundle.ca_cert_path, &config.ca_common_name)?;
+        configure_plugin_git_trust(&config, &paths);
         apply_hosts(&config, &paths)?;
         let _ = flush_dns_cache();
     }
@@ -186,6 +220,7 @@ pub fn helper_start(config_path: Option<PathBuf>) -> Result<()> {
 
         let bundle = ensure_bundle(&config, &paths.cert_dir)?;
         install_ca(&bundle.ca_cert_path, &config.ca_common_name)?;
+        configure_plugin_git_trust(&config, &paths);
 
         let current = reconcile_running_state(&paths, &config)?;
         if current.running {

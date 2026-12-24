@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -395,6 +395,65 @@ pub fn run_command(command: &str, args: &[&str]) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Git for Windows 默认使用 OpenSSL 自带 CA 包，不读 Windows 根证书存储。
+/// 对 LDoDNS 接管的域名改用 schannel 后端，使 Git 能信任已安装到系统存储的 LDoDNS 根证书。
+pub fn configure_git_schannel_hosts(hosts: &[String]) -> Result<usize> {
+    let hosts: Vec<&str> = hosts
+        .iter()
+        .map(|host| host.trim())
+        .filter(|host| {
+            !host.is_empty()
+                && !host.contains('*')
+                && !host.contains('/')
+                && !host.contains(':')
+                && !host.contains(' ')
+        })
+        .collect();
+    if hosts.is_empty() {
+        return Ok(0);
+    }
+
+    let git = find_git_executable().context("未找到 Git 可执行文件")?;
+    let mut configured = 0;
+    for host in hosts {
+        let key = format!("http.https://{host}.sslBackend");
+        let mut child = Command::new(&git);
+        child.args(["config", "--global", "--replace-all", &key, "schannel"]);
+        configure_hidden_windows_command(&mut child);
+        let output = child
+            .output()
+            .with_context(|| format!("failed to execute {}", git.display()))?;
+        if !output.status.success() {
+            bail!(
+                "git config failed for {key}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        configured += 1;
+    }
+    Ok(configured)
+}
+
+fn find_git_executable() -> Option<PathBuf> {
+    let mut check = Command::new("git");
+    check.arg("--version");
+    configure_hidden_windows_command(&mut check);
+    if let Ok(output) = check.output()
+        && output.status.success()
+    {
+        return Some(PathBuf::from("git"));
+    }
+
+    let mut candidates = vec![
+        PathBuf::from(r"C:\Program Files\Git\cmd\git.exe"),
+        PathBuf::from(r"C:\Program Files (x86)\Git\cmd\git.exe"),
+    ];
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(local_app_data).join(r"Programs\Git\cmd\git.exe"));
+    }
+    candidates.into_iter().find(|path| path.is_file())
 }
 
 fn configure_hidden_windows_command(command: &mut Command) {
