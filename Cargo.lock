@@ -1861,6 +1861,8 @@ dependencies = [
  "ldodns-core",
  "ldodns-version",
  "reqwest",
+ "serde",
+ "serde_json",
  "sha2",
 ]
 

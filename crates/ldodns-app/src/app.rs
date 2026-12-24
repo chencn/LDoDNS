@@ -41,8 +41,15 @@ enum Event {
     Status(ServiceState),
     Logs(Vec<String>),
     UpdateChecked(Result<Option<Item>, String>),
-    UpdateDownloaded(Result<Downloaded, String>),
-    UpdateLaunch(Result<(), String>),
+    UpdateProgress(u8),
+    UpdateDownloaded {
+        item: Item,
+        result: Result<Downloaded, String>,
+    },
+    UpdateLaunch {
+        downloaded: Downloaded,
+        result: Result<(), String>,
+    },
     AutostartDone {
         enabled: bool,
         result: Result<(), String>,
@@ -53,9 +60,20 @@ enum UpdateUi {
     Idle,
     Checking,
     Available(Item),
-    Downloading(Item),
+    Downloading {
+        item: Item,
+        percent: u8,
+    },
     Ready(Downloaded),
-    Error(String),
+    DownloadFailed {
+        item: Item,
+        error: String,
+    },
+    InstallFailed {
+        downloaded: Downloaded,
+        error: String,
+    },
+    CheckFailed(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -183,40 +201,61 @@ impl LdodnsApp {
             return;
         };
         let sender = self.sender.clone();
+        let accelerate = self.config.update_accelerate;
         self.update = UpdateUi::Checking;
         thread::spawn(move || {
-            let result = ldodns_update::check_latest().map_err(|e| format!("{e:#}"));
+            let result = ldodns_update::check_latest(accelerate).map_err(|e| format!("{e:#}"));
             let _ = sender.send(Event::UpdateChecked(result));
             waker.wake();
         });
     }
 
-    fn trigger_download(&mut self) {
-        let UpdateUi::Available(item) = &self.update else {
-            return;
-        };
-        let item = item.clone();
+    fn start_download(&mut self, item: Item) {
         let Some(waker) = self.waker.clone() else {
             return;
         };
         let sender = self.sender.clone();
         let dir = self.paths.update_dir.clone();
-        self.update = UpdateUi::Downloading(item.clone());
+        let accelerate = self.config.update_accelerate;
+        self.update = UpdateUi::Downloading {
+            item: item.clone(),
+            percent: 0,
+        };
         thread::spawn(move || {
-            let result = ldodns_update::download(&item, &dir).map_err(|e| format!("{e:#}"));
-            let _ = sender.send(Event::UpdateDownloaded(result));
+            let progress_sender = sender.clone();
+            let progress_waker = waker.clone();
+            let result =
+                ldodns_update::download_with_progress(&item, &dir, accelerate, |percent| {
+                    let _ = progress_sender.send(Event::UpdateProgress(percent));
+                    progress_waker.wake();
+                })
+                .map_err(|e| format!("{e:#}"));
+            let _ = sender.send(Event::UpdateDownloaded { item, result });
             waker.wake();
         });
+    }
+
+    fn trigger_download(&mut self) {
+        if let UpdateUi::Available(item) = &self.update {
+            let item = item.clone();
+            self.start_download(item);
+        }
     }
 
     fn trigger_launch_update(&mut self) {
         if self.busy.is_some() {
             return;
         }
-        let UpdateUi::Ready(downloaded) = &self.update else {
-            return;
+        let downloaded = match &self.update {
+            UpdateUi::Ready(downloaded) => downloaded.clone(),
+            UpdateUi::InstallFailed { downloaded, .. } => downloaded.clone(),
+            _ => return,
         };
-        let downloaded = downloaded.clone();
+        if !downloaded.path.exists() {
+            self.update = UpdateUi::Idle;
+            self.show_toast("安装包已不存在，请重新检查更新");
+            return;
+        }
         let Some(waker) = self.waker.clone() else {
             return;
         };
@@ -231,9 +270,25 @@ impl LdodnsApp {
             let _ = service::helper_stop(Some(config_path));
             let result = ldodns_update::launch_installer(&downloaded, was_running)
                 .map_err(|e| format!("{e:#}"));
-            let _ = sender.send(Event::UpdateLaunch(result));
+            let _ = sender.send(Event::UpdateLaunch { downloaded, result });
             waker.wake();
         });
+    }
+
+    fn handle_update_click(&mut self) {
+        match &self.update {
+            UpdateUi::Available(item) => {
+                let item = item.clone();
+                self.start_download(item);
+            }
+            UpdateUi::Ready(_) | UpdateUi::InstallFailed { .. } => self.trigger_launch_update(),
+            UpdateUi::DownloadFailed { item, .. } => {
+                let item = item.clone();
+                self.start_download(item);
+            }
+            UpdateUi::CheckFailed(_) => self.trigger_check_update(),
+            _ => {}
+        }
     }
 
     fn save_config(&mut self, _ui: &mut Ui<'_>) {
@@ -281,8 +336,7 @@ impl LdodnsApp {
                 self.show_toast("当前已是最新版本");
             }
             Err(err) => {
-                self.update = UpdateUi::Error(err.clone());
-                self.show_toast(format!("检查更新失败：{err}"));
+                self.update = UpdateUi::CheckFailed(err);
             }
         }
     }
@@ -292,12 +346,15 @@ impl LdodnsApp {
         let pid = self.status.pid;
         let busy = self.busy;
         let error = self.status.last_error.clone();
+        let update = &self.update;
+        let update_visible = !matches!(update, UpdateUi::Idle);
         let mut go_details = false;
         let mut go_settings = false;
         let mut click_action = false;
+        let mut click_update = false;
 
         ui.stack().w_fill().h_fill().children(|ui| {
-            // 首页只留中间的大按钮；详情和设置都收进右下角。
+            // 首页只留中间的大按钮；详情、更新状态和设置都收进右下角。
             ui.column()
                 .w_fill()
                 .h_fill()
@@ -311,17 +368,16 @@ impl LdodnsApp {
                     ui_status_caption(ui, running, pid, busy, error.as_deref());
                 });
 
-            if self.has_update_banner() {
-                self.ui_update_chip(ui);
-            }
-
             ui.row()
                 .absolute()
                 .right(18)
                 .bottom(12)
                 .items_center()
-                .gap(2)
+                .gap(4)
                 .children(|ui| {
+                    if update_visible && update_status_button(ui, update, busy.is_some()) {
+                        click_update = true;
+                    }
                     // 两个入口只画图标，和背景融为一体；不显示文字或按钮底框。
                     if corner_icon_button(ui, IconName::Info, "详情") {
                         go_details = true;
@@ -332,6 +388,9 @@ impl LdodnsApp {
                 });
         });
 
+        if click_update {
+            self.handle_update_click();
+        }
         if go_details {
             self.page = Page::Details;
         }
@@ -351,66 +410,14 @@ impl LdodnsApp {
         }
     }
 
-    fn ui_update_chip(&mut self, ui: &mut Ui<'_>) {
-        let theme = ui.theme();
-        let surface = if theme.is_dark() {
-            Color::hex(0x242B3B).alpha(0.86)
-        } else {
-            Color::hex(0xFFFFFF).alpha(0.78)
-        };
-        let mut download = false;
-        let mut launch = false;
-        ui.row()
-            .absolute()
-            .left(20)
-            .bottom(12)
-            .items_center()
-            .gap(8)
-            .px(12)
-            .py(6)
-            .rounded(18)
-            .bg(surface)
-            .border(1.0, glass_border(&theme))
-            .shadow(18, 5, glass_shadow(&theme))
-            .children(|ui| match &self.update {
-                UpdateUi::Ready(downloaded) => {
-                    ui.text(format!("新版本 {} 已就绪", downloaded.version))
-                        .text_sm();
-                    if ui
-                        .button("重启并更新")
-                        .primary()
-                        .small()
-                        .disabled(self.busy.is_some())
-                        .clicked()
-                    {
-                        launch = true;
-                    }
-                }
-                UpdateUi::Available(item) => {
-                    ui.text(format!("发现新版本 {}", item.version)).text_sm();
-                    if ui.button("下载").primary().small().clicked() {
-                        download = true;
-                    }
-                }
-                UpdateUi::Downloading(item) => {
-                    ui.text(format!("正在下载 {}…", item.version))
-                        .text_sm()
-                        .muted();
-                }
-                _ => {}
-            });
-        if download {
-            self.trigger_download();
-        }
-        if launch {
-            self.trigger_launch_update();
-        }
-    }
-
-    fn has_update_banner(&self) -> bool {
+    fn has_update_content(&self) -> bool {
         matches!(
             self.update,
-            UpdateUi::Available(_) | UpdateUi::Downloading(_) | UpdateUi::Ready(_)
+            UpdateUi::Available(_)
+                | UpdateUi::Downloading { .. }
+                | UpdateUi::Ready(_)
+                | UpdateUi::DownloadFailed { .. }
+                | UpdateUi::InstallFailed { .. }
         )
     }
 
@@ -448,12 +455,53 @@ impl LdodnsApp {
                     self.trigger_download();
                 }
             }
-            UpdateUi::Downloading(item) => {
-                let version = item.version.clone();
+            UpdateUi::Downloading { item, percent } => {
+                let text = format!("正在下载 {}：{percent}%", item.version);
                 ios_row(ui, |ui| {
-                    ui.text(format!("正在下载 {version}…")).text_size(15.0);
-                    ui.button("下载中…").outline().small().disabled(true);
+                    ui.text(text).text_size(15.0);
+                    ui.button("下载中").outline().small().disabled(true);
                 });
+            }
+            UpdateUi::DownloadFailed { error, .. } => {
+                let error = error.clone();
+                let theme = ui.theme();
+                let mut retry = false;
+                ios_row(ui, |ui| {
+                    ui.text("下载更新失败").text_size(15.0);
+                    if ui.button("重试").primary().small().clicked() {
+                        retry = true;
+                    }
+                });
+                ui.column().w_fill().px(16).pb(12).children(|ui| {
+                    ui.text(error).text_sm().text_color(theme.danger);
+                });
+                if retry {
+                    self.handle_update_click();
+                }
+            }
+            UpdateUi::InstallFailed { downloaded, error } => {
+                let version = downloaded.version.clone();
+                let error = error.clone();
+                let theme = ui.theme();
+                let mut retry = false;
+                ios_row(ui, |ui| {
+                    ui.text(format!("更新 {version} 安装失败")).text_size(15.0);
+                    if ui
+                        .button("重试")
+                        .primary()
+                        .small()
+                        .disabled(self.busy.is_some())
+                        .clicked()
+                    {
+                        retry = true;
+                    }
+                });
+                ui.column().w_fill().px(16).pb(12).children(|ui| {
+                    ui.text(error).text_sm().text_color(theme.danger);
+                });
+                if retry {
+                    self.trigger_launch_update();
+                }
             }
             _ => {}
         }
@@ -703,12 +751,25 @@ impl LdodnsApp {
 
     fn ui_update_card(&mut self, ui: &mut Ui<'_>) {
         let theme = ui.theme();
+        let mut accelerate = self.config.update_accelerate;
+        let mut accelerate_changed = false;
         ios_section(ui, "关于", |ui| {
             ios_row(ui, |ui| {
                 ui.text("版本").text_size(15.0);
                 ui.text(VERSION.trim())
                     .text_size(14.0)
                     .text_color(theme.muted_foreground);
+            });
+            ios_divider(ui);
+            ios_row(ui, |ui| {
+                ui.text("更新下载加速").text_size(15.0);
+                if ui
+                    .switch(&mut accelerate, "")
+                    .aria_label("更新下载加速")
+                    .changed()
+                {
+                    accelerate_changed = true;
+                }
             });
             ios_divider(ui);
             let checking = matches!(self.update, UpdateUi::Checking);
@@ -728,17 +789,26 @@ impl LdodnsApp {
                     self.trigger_check_update();
                 }
             }
-            if self.has_update_banner() {
+            if self.has_update_content() {
                 ios_divider(ui);
                 self.ui_update_content(ui);
             }
-            if let UpdateUi::Error(err) = &self.update {
+            if let UpdateUi::CheckFailed(err) = &self.update {
                 ios_divider(ui);
                 ui.column().w_fill().px(16).py(12).children(|ui| {
                     ui.text(err).text_sm().text_color(theme.danger);
                 });
             }
         });
+        if accelerate_changed {
+            self.config.update_accelerate = accelerate;
+            self.save_config(ui);
+            self.show_toast(if accelerate {
+                "已开启更新下载加速"
+            } else {
+                "已关闭更新下载加速"
+            });
+        }
     }
 
     fn ui_toast(&self, ui: &mut Ui<'_>) {
@@ -1016,6 +1086,7 @@ impl App for LdodnsApp {
 
             let sender = self.sender.clone();
             let update_waker = waker.clone();
+            let background_config_path = self.config_path.clone();
             thread::spawn(move || {
                 thread::sleep(Duration::from_secs(5));
                 let mut last_checked_unix: Option<u64> = None;
@@ -1033,7 +1104,11 @@ impl App for LdodnsApp {
                     };
                     if due && ldodns_update::enabled() && ldodns_update::is_installed() {
                         last_checked_unix = Some(now_unix);
-                        let result = ldodns_update::check_latest().map_err(|e| format!("{e:#}"));
+                        let accelerate = AppConfig::load_or_create(&background_config_path)
+                            .map(|config| config.update_accelerate)
+                            .unwrap_or(true);
+                        let result =
+                            ldodns_update::check_latest(accelerate).map_err(|e| format!("{e:#}"));
                         if let Ok(Some(ref item)) = result
                             && ldodns_update::version_newer(item.version.trim(), VERSION.trim())
                         {
@@ -1098,20 +1173,26 @@ impl App for LdodnsApp {
                 }
                 Event::Logs(logs) => self.logs = logs,
                 Event::UpdateChecked(result) => self.handle_update_checked(result),
-                Event::UpdateDownloaded(result) => match result {
+                Event::UpdateProgress(percent) => {
+                    if let UpdateUi::Downloading {
+                        percent: current, ..
+                    } = &mut self.update
+                    {
+                        *current = percent.min(100);
+                    }
+                }
+                Event::UpdateDownloaded { item, result } => match result {
                     Ok(downloaded) => self.update = UpdateUi::Ready(downloaded),
-                    Err(err) => {
-                        self.update = UpdateUi::Error(err.clone());
-                        self.show_toast(format!("下载更新失败：{err}"));
+                    Err(error) => {
+                        self.update = UpdateUi::DownloadFailed { item, error };
                     }
                 },
-                Event::UpdateLaunch(result) => {
+                Event::UpdateLaunch { downloaded, result } => {
                     self.busy = None;
                     match result {
                         Ok(()) => self.quitting = true,
-                        Err(err) => {
-                            self.update = UpdateUi::Error(err.clone());
-                            self.show_toast(format!("启动更新失败：{err}"));
+                        Err(error) => {
+                            self.update = UpdateUi::InstallFailed { downloaded, error };
                         }
                     }
                 }
@@ -1768,6 +1849,137 @@ fn ui_status_caption(
     });
 }
 
+fn paint_update_progress(p: &mut cpui::Painter<'_>, percent: u8) {
+    let (w, h) = p.size();
+    let (cx, cy) = (w / 2.0, h / 2.0);
+    let radius = (w.min(h) / 2.0 - 1.8).max(1.0);
+    let color = p.theme().accent;
+    p.circle((cx, cy), radius, 1.8, color.alpha(0.28));
+    let fraction = percent.min(100) as f32 / 100.0;
+    if fraction <= 0.0 {
+        return;
+    }
+    let steps = ((fraction * 32.0).ceil() as usize).max(2);
+    let mut arc = UiPath::new();
+    let start = -std::f32::consts::FRAC_PI_2;
+    for index in 0..=steps {
+        let t = index as f32 / steps as f32;
+        let angle = start + fraction * std::f32::consts::TAU * t;
+        let (x, y) = (cx + radius * angle.cos(), cy + radius * angle.sin());
+        if index == 0 {
+            arc.move_to(x, y);
+        } else {
+            arc.line_to(x, y);
+        }
+    }
+    p.stroke_path(&arc, StrokeStyle::new(1.8).cap(LineCap::Round), color);
+}
+
+enum UpdateBadgeIcon {
+    Icon(IconName),
+    Progress(u8),
+}
+
+fn update_status_button(ui: &mut Ui<'_>, update: &UpdateUi, busy: bool) -> bool {
+    let theme = ui.theme();
+    let (icon, ink, fill, label) = match update {
+        UpdateUi::Idle => return false,
+        UpdateUi::Checking => (
+            UpdateBadgeIcon::Icon(IconName::Refresh),
+            theme.muted_foreground,
+            theme.muted.alpha(0.55),
+            "检查中".to_string(),
+        ),
+        UpdateUi::Available(_) => (
+            UpdateBadgeIcon::Icon(IconName::DownloadLine),
+            theme.accent,
+            theme.accent.alpha(0.14),
+            "更新".to_string(),
+        ),
+        UpdateUi::Downloading { percent, .. } => (
+            UpdateBadgeIcon::Progress(*percent),
+            theme.accent,
+            theme.accent.alpha(0.14),
+            format!("{percent}%"),
+        ),
+        UpdateUi::Ready(_) => (
+            UpdateBadgeIcon::Icon(IconName::Refresh),
+            theme.accent_foreground,
+            theme.accent,
+            "重新启动".to_string(),
+        ),
+        UpdateUi::DownloadFailed { .. }
+        | UpdateUi::InstallFailed { .. }
+        | UpdateUi::CheckFailed(_) => (
+            UpdateBadgeIcon::Icon(IconName::Warning),
+            theme.danger,
+            theme.danger.alpha(0.14),
+            "重试".to_string(),
+        ),
+    };
+    let actionable = !matches!(update, UpdateUi::Checking | UpdateUi::Downloading { .. })
+        && !(busy && matches!(update, UpdateUi::Ready(_) | UpdateUi::InstallFailed { .. }));
+    let min_width = if matches!(icon, UpdateBadgeIcon::Progress(_)) {
+        64.0
+    } else {
+        0.0
+    };
+    let response = ui
+        .row()
+        .h(30.0)
+        .min_w(min_width)
+        .items_center()
+        .justify_center()
+        .gap(5)
+        .px(10)
+        .rounded(15)
+        .bg(fill)
+        .children_with_response(|ui| {
+            ui.canvas(14.0, 14.0)
+                .pointer_events_none()
+                .paint(move |p| match icon {
+                    UpdateBadgeIcon::Icon(name) => {
+                        let (w, h) = p.size();
+                        let size = 12.0;
+                        p.icon(
+                            name,
+                            Rect::new((w - size) / 2.0, (h - size) / 2.0, size, size),
+                            ink,
+                        );
+                    }
+                    UpdateBadgeIcon::Progress(percent) => paint_update_progress(p, percent),
+                });
+            ui.text(label).font_bold().text_size(12.5).text_color(ink);
+        })
+        .1;
+    ui.tooltip(&response, update_tooltip(update));
+    if actionable && (response.hovered() || response.pressed()) {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    actionable && response.clicked()
+}
+
+fn update_tooltip(update: &UpdateUi) -> String {
+    match update {
+        UpdateUi::Checking => "正在检查更新…".to_string(),
+        UpdateUi::Available(item) => format!("有可用的新版本：{}", item.version),
+        UpdateUi::Downloading { item, percent } => {
+            format!("正在下载 {}：{percent}%", item.version)
+        }
+        UpdateUi::Ready(downloaded) => {
+            format!("新版本 {} 已就绪，点击重启更新", downloaded.version)
+        }
+        UpdateUi::DownloadFailed { item, error } => {
+            format!("下载 {} 失败：{error}；点击重试", item.version)
+        }
+        UpdateUi::InstallFailed { downloaded, error } => {
+            format!("安装 {} 失败：{error}；点击重试", downloaded.version)
+        }
+        UpdateUi::CheckFailed(error) => format!("检查更新失败：{error}；点击重试"),
+        UpdateUi::Idle => String::new(),
+    }
+}
+
 fn corner_icon_button(ui: &mut Ui<'_>, icon: IconName, label: &'static str) -> bool {
     let theme = ui.theme();
     ui.canvas(30.0, 30.0)
@@ -1932,7 +2144,15 @@ pub fn run(config_override: Option<PathBuf>, from_autostart: bool) -> Result<()>
     let paths = service::resolve_paths(config_override)?;
     let config_path = paths.config_path.clone();
     let config = AppConfig::load_or_create(&config_path)?;
+    let install_failure = ldodns_update::take_install_failure(&paths.update_dir);
     ldodns_update::cleanup_old_packages(&paths.update_dir, VERSION.trim());
+    let initial_update = match install_failure {
+        Some(failure) => UpdateUi::InstallFailed {
+            downloaded: failure.downloaded,
+            error: failure.error,
+        },
+        None => UpdateUi::Idle,
+    };
 
     let instance = match SingleInstance::acquire(APP_ID)? {
         Acquired::Held(instance) => instance,
@@ -1981,7 +2201,7 @@ pub fn run(config_override: Option<PathBuf>, from_autostart: bool) -> Result<()>
         _machine_lock: Some(machine_lock),
         _instance: instance,
         tray: None,
-        update: UpdateUi::Idle,
+        update: initial_update,
         app_icon,
         auto_start_pending: true,
         start_in_tray: from_autostart,

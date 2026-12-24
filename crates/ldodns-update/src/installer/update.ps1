@@ -3,18 +3,29 @@
 $ErrorActionPreference = 'Stop'
 $ParentId = [int]$env:LDODNS_UPDATE_PARENT
 $Setup = $env:LDODNS_UPDATE_SETUP
+$Version = $env:LDODNS_UPDATE_VERSION
 $Executable = $env:LDODNS_UPDATE_EXE
 $Relaunch = $env:LDODNS_UPDATE_RELAUNCH
 $Expected = $env:LDODNS_UPDATE_SHA256
+$ResultFile = if ($Setup) { Join-Path (Split-Path -Parent $Setup) 'install-result.json' }
+$LogFile = if ($Setup) { Join-Path (Split-Path -Parent $Setup) 'install-error.log' }
 $held = $null
 function Get-Sha256([IO.Stream]$stream) {
     $sha = [Security.Cryptography.SHA256]::Create()
     try { -join ($sha.ComputeHash($stream) | ForEach-Object { $_.ToString('x2') }) }
     finally { $sha.Dispose() }
 }
-$Log = if ($Setup) { Join-Path (Split-Path -Parent $Setup) 'install-error.log' }
+function Start-Ldodns([string]$Arguments) {
+    if (-not (Test-Path -LiteralPath $Executable)) { return }
+    $dir = Split-Path -Parent $Executable
+    if ($Arguments) {
+        Start-Process -FilePath $Executable -WorkingDirectory $dir -ArgumentList $Arguments | Out-Null
+    } else {
+        Start-Process -FilePath $Executable -WorkingDirectory $dir | Out-Null
+    }
+}
 try {
-    Remove-Item -Path Env:LDODNS_UPDATE_*
+    Remove-Item -Path Env:LDODNS_UPDATE_* -ErrorAction SilentlyContinue
     $parent = Get-Process -Id $ParentId -ErrorAction SilentlyContinue
     if ($parent) { $parent.WaitForExit() }
     $deadline = (Get-Date).AddSeconds(30)
@@ -35,22 +46,35 @@ try {
         throw 'the installer left the application unchanged'
     }
     $held.Dispose()
-    $arguments = if ($Relaunch -eq '1') { '--autostart' } else { '' }
-    Start-Process -FilePath $Executable -WorkingDirectory $directory -ArgumentList $arguments
+    $held = $null
+    if ($Relaunch -eq '1') {
+        Start-Ldodns '--autostart'
+    } else {
+        Start-Ldodns ''
+    }
+    if ($ResultFile) { Remove-Item -LiteralPath $ResultFile -ErrorAction SilentlyContinue }
+    if ($LogFile) { Remove-Item -LiteralPath $LogFile -ErrorAction SilentlyContinue }
     exit 0
 } catch {
     if ($held) { $held.Dispose() }
-    if ($Log) {
-        try { $_ | Out-String | Set-Content -Path $Log -ErrorAction Stop }
-        catch { Write-Error "could not write $Log" -ErrorAction Continue }
+    $message = $_.Exception.Message
+    if (-not $message) { $message = ($_ | Out-String).Trim() }
+    if ($LogFile) {
+        try {
+            [IO.File]::WriteAllText($LogFile, ($_ | Out-String), (New-Object System.Text.UTF8Encoding($false)))
+        } catch { }
     }
-    try {
-        Add-Type -AssemblyName System.Windows.Forms
-        [System.Windows.Forms.MessageBox]::Show(
-            "自动安装失败，请手动运行已下载的安装包：`n$Setup",
-            'LDoDNS 更新失败',
-            [System.Windows.Forms.MessageBoxButtons]::OK,
-            [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
-    } catch { }
+    if ($ResultFile -and $Setup -and $Expected) {
+        try {
+            $payload = @{
+                error = $message
+                version = $Version
+                setup = $Setup
+                sha256 = $Expected
+            } | ConvertTo-Json -Compress
+            [IO.File]::WriteAllText($ResultFile, $payload, (New-Object System.Text.UTF8Encoding($false)))
+        } catch { }
+    }
+    try { Start-Ldodns '' } catch { }
     exit 1
 }

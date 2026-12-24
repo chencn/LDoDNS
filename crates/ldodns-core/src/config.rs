@@ -45,10 +45,16 @@ pub struct AppConfig {
     pub autostart: bool,
     #[serde(default = "default_theme")]
     pub theme: String,
+    #[serde(default = "default_update_accelerate")]
+    pub update_accelerate: bool,
 }
 
 fn default_theme() -> String {
     "light".to_string()
+}
+
+fn default_update_accelerate() -> bool {
+    true
 }
 
 impl Default for AppConfig {
@@ -338,6 +344,7 @@ server_common_name = "linux.do"
         assert_eq!(config.http_port, 80);
         assert_eq!(config.https_port, 443);
         assert_eq!(config.fake_sni, Some("www.cloudflare.com".to_string()));
+        assert!(config.update_accelerate);
         assert_eq!(reloaded, customized);
 
         cleanup_test_dir(&root);

@@ -28,13 +28,67 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use ed25519_dalek::{Signature, VerifyingKey};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Appcast file fetched from the configured update base URL.
 pub const FEED_FILE: &str = "appcast-windows.xml";
+/// Written by the PowerShell updater when automatic installation fails.
+pub const INSTALL_FAILURE_FILE: &str = "install-result.json";
 const MARKER_FILE: &str = "ldodns-installation";
 const FEED_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(1800);
+/// GitHub 资源加速前缀：appcast 与安装包优先经此下载，失败后回退直连 GitHub。
+const GITHUB_PROXY_PREFIX: &str = "https://gh-proxy.com/";
+
+/// 给 GitHub 资源地址加上加速前缀；已带前缀或非 GitHub 地址保持原样。
+fn github_proxy_url(url: &str) -> String {
+    if url.starts_with(GITHUB_PROXY_PREFIX) {
+        return url.to_owned();
+    }
+    let is_github = [
+        "https://github.com/",
+        "http://github.com/",
+        "https://raw.githubusercontent.com/",
+        "https://objects.githubusercontent.com/",
+    ]
+    .iter()
+    .any(|prefix| url.starts_with(prefix));
+    if is_github {
+        format!("{GITHUB_PROXY_PREFIX}{url}")
+    } else {
+        url.to_owned()
+    }
+}
+
+/// 优先加速地址，附加直连地址作为回退；关闭加速时只保留原地址。
+fn candidate_urls(url: &str, accelerate: bool) -> Vec<String> {
+    let accelerated = if accelerate {
+        github_proxy_url(url)
+    } else {
+        url.to_owned()
+    };
+    if accelerated == url {
+        vec![url.to_owned()]
+    } else {
+        vec![accelerated, url.to_owned()]
+    }
+}
+
+/// 自动安装失败时由更新脚本写入供下次启动显示的结果。
+#[derive(Debug, Clone)]
+pub struct InstallFailure {
+    pub error: String,
+    pub downloaded: Downloaded,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct InstallFailureRecord {
+    error: String,
+    version: String,
+    setup: PathBuf,
+    sha256: String,
+}
 
 /// One verified update candidate from the appcast.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,33 +154,50 @@ pub fn is_installed() -> bool {
 }
 
 /// Check the feed for a version newer than the running version.
-pub fn check_latest() -> Result<Option<Item>> {
+pub fn check_latest(accelerate: bool) -> Result<Option<Item>> {
     if !enabled() || !is_installed() {
         return Ok(None);
     }
     let url = feed_url();
     let key = configured_key().ok_or_else(|| anyhow!("missing update public key"))?;
     let client = reqwest::blocking::Client::builder()
+        .no_proxy()
         .timeout(FEED_TIMEOUT)
         .build()
         .context("failed to build update HTTP client")?;
+    let mut errors = Vec::new();
+    for candidate in candidate_urls(&url, accelerate) {
+        match fetch_feed(&client, &candidate, &key) {
+            Ok(item) => {
+                let Some(item) = item else {
+                    return Ok(None);
+                };
+                return if version_newer(&item.version, ldodns_version::VERSION.trim()) {
+                    Ok(Some(item))
+                } else {
+                    Ok(None)
+                };
+            }
+            Err(err) => errors.push(format!("{err:#}")),
+        }
+    }
+    Err(anyhow!(errors.join("；")))
+}
+
+fn fetch_feed(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    key: &VerifyingKey,
+) -> Result<Option<Item>> {
     let response = client
-        .get(&url)
+        .get(url)
         .send()
         .with_context(|| format!("failed to fetch {url}"))?
         .error_for_status()
         .with_context(|| format!("update feed returned an error: {url}"))?;
     let xml = response.text().context("failed to read update feed")?;
-    verify_feed(&xml, &key)?;
-    let Some(item) = parse_feed(&xml)? else {
-        return Ok(None);
-    };
-    let current = ldodns_version::VERSION.trim();
-    if version_newer(&item.version, current) {
-        Ok(Some(item))
-    } else {
-        Ok(None)
-    }
+    verify_feed(&xml, key)?;
+    parse_feed(&xml)
 }
 
 /// Verify the Sparkle signature block appended to the appcast.
@@ -255,27 +326,74 @@ fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
 /// # Errors
 ///
 /// Returns an error when the download or any verification fails.
-pub fn download(item: &Item, update_dir: &Path) -> Result<Downloaded> {
+pub fn download(item: &Item, update_dir: &Path, accelerate: bool) -> Result<Downloaded> {
+    download_with_progress(item, update_dir, accelerate, |_| {})
+}
+
+/// Download an update and report percentage changes to `progress`.
+///
+/// # Errors
+///
+/// Returns an error when the download or any verification fails.
+pub fn download_with_progress(
+    item: &Item,
+    update_dir: &Path,
+    accelerate: bool,
+    mut progress: impl FnMut(u8),
+) -> Result<Downloaded> {
     std::fs::create_dir_all(update_dir)
         .with_context(|| format!("failed to create {}", update_dir.display()))?;
     let name = format!("LDoDNS-{}-windows-x64-setup.exe", item.version);
     let path = update_dir.join(&name);
     let tmp = path.with_extension("exe.part");
     let client = reqwest::blocking::Client::builder()
+        .no_proxy()
         .timeout(DOWNLOAD_TIMEOUT)
         .build()
         .context("failed to build download client")?;
+    let key = configured_key().ok_or_else(|| anyhow!("missing update public key"))?;
+    let mut errors = Vec::new();
+    for candidate in candidate_urls(&item.url, accelerate) {
+        let _ = std::fs::remove_file(&tmp);
+        match download_candidate(&client, &candidate, item, &tmp, &path, &key, &mut progress) {
+            Ok(sha256) => {
+                progress(100);
+                return Ok(Downloaded {
+                    path,
+                    version: item.version.clone(),
+                    sha256,
+                });
+            }
+            Err(err) => errors.push(format!("{err:#}")),
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    Err(anyhow!(errors.join("；")))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_candidate(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    item: &Item,
+    tmp: &Path,
+    path: &Path,
+    key: &VerifyingKey,
+    progress: &mut dyn FnMut(u8),
+) -> Result<[u8; 32]> {
     let mut response = client
-        .get(&item.url)
+        .get(url)
         .send()
-        .with_context(|| format!("failed to download {}", item.url))?
+        .with_context(|| format!("failed to download {url}"))?
         .error_for_status()
         .context("update download returned an error")?;
     let mut file =
-        File::create(&tmp).with_context(|| format!("failed to create {}", tmp.display()))?;
+        File::create(tmp).with_context(|| format!("failed to create {}", tmp.display()))?;
     let mut hasher = Sha256::new();
     let mut total: u64 = 0;
+    let mut last_percent = 0u8;
     let mut buffer = [0u8; 64 * 1024];
+    progress(0);
     loop {
         let read = response
             .read(&mut buffer)
@@ -287,34 +405,34 @@ pub fn download(item: &Item, update_dir: &Path) -> Result<Downloaded> {
         hasher.update(&buffer[..read]);
         file.write_all(&buffer[..read])
             .with_context(|| format!("failed to write {}", tmp.display()))?;
+        if item.length > 0 {
+            let percent = ((u128::from(total) * 100) / u128::from(item.length)).min(100) as u8;
+            if percent != last_percent {
+                last_percent = percent;
+                progress(percent);
+            }
+        }
     }
     file.flush().context("failed to flush download")?;
     drop(file);
     if total != item.length {
-        let _ = std::fs::remove_file(&tmp);
         bail!(
             "downloaded package size {total} does not match expected {}",
             item.length
         );
     }
-    let bytes = std::fs::read(&tmp).with_context(|| format!("failed to read {}", tmp.display()))?;
+    let bytes = std::fs::read(tmp).with_context(|| format!("failed to read {}", tmp.display()))?;
     let signature = Signature::from_bytes(&item.signature);
-    let key = configured_key().ok_or_else(|| anyhow!("missing update public key"))?;
     if key.verify_strict(&bytes, &signature).is_err() {
-        let _ = std::fs::remove_file(&tmp);
         bail!("downloaded package signature verification failed");
     }
     let digest: [u8; 32] = hasher.finalize().into();
     if path.exists() {
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path);
     }
-    std::fs::rename(&tmp, &path)
+    std::fs::rename(tmp, path)
         .with_context(|| format!("failed to move download to {}", path.display()))?;
-    Ok(Downloaded {
-        path,
-        version: item.version.clone(),
-        sha256: digest,
-    })
+    Ok(digest)
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -338,12 +456,16 @@ pub fn launch_installer(downloaded: &Downloaded, relaunch: bool) -> Result<()> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let exe = std::env::current_exe().context("failed to locate current executable")?;
+    if let Some(dir) = downloaded.path.parent() {
+        clear_install_failure(dir);
+    }
     let script = include_str!("installer/update.ps1");
     let mut command = Command::new("powershell.exe");
     command
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .env("LDODNS_UPDATE_PARENT", std::process::id().to_string())
         .env("LDODNS_UPDATE_SETUP", &downloaded.path)
+        .env("LDODNS_UPDATE_VERSION", &downloaded.version)
         .env("LDODNS_UPDATE_EXE", &exe)
         .env("LDODNS_UPDATE_RELAUNCH", if relaunch { "1" } else { "0" })
         .env("LDODNS_UPDATE_SHA256", hex(&downloaded.sha256))
@@ -353,6 +475,41 @@ pub fn launch_installer(downloaded: &Downloaded, relaunch: bool) -> Result<()> {
         .creation_flags(CREATE_NO_WINDOW);
     command.spawn().context("failed to launch update script")?;
     Ok(())
+}
+
+/// Read and remove the failure record written by the updater script.
+pub fn take_install_failure(update_dir: &Path) -> Option<InstallFailure> {
+    let path = update_dir.join(INSTALL_FAILURE_FILE);
+    let text = std::fs::read_to_string(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    let record: InstallFailureRecord = serde_json::from_str(&text).ok()?;
+    let sha256 = parse_hex_sha256(&record.sha256)?;
+    let downloaded = Downloaded {
+        path: record.setup,
+        version: record.version,
+        sha256,
+    };
+    Some(InstallFailure {
+        error: record.error,
+        downloaded,
+    })
+}
+
+fn parse_hex_sha256(value: &str) -> Option<[u8; 32]> {
+    let value = value.trim();
+    if value.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (index, byte) in out.iter_mut().enumerate() {
+        let start = index * 2;
+        *byte = u8::from_str_radix(&value[start..start + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+fn clear_install_failure(update_dir: &Path) {
+    let _ = std::fs::remove_file(update_dir.join(INSTALL_FAILURE_FILE));
 }
 
 /// Remove old installers after a successful update, keeping only the current
@@ -388,9 +545,23 @@ pub fn cleanup_old_packages(update_dir: &Path, current_version: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{compare_versions, parse_feed, verify_feed, version_newer};
+    use super::{candidate_urls, compare_versions, parse_feed, verify_feed, version_newer};
     use base64::Engine as _;
     use ed25519_dalek::{Signer, SigningKey};
+
+    #[test]
+    fn accelerates_github_urls_and_falls_back_to_direct() {
+        let direct = "https://github.com/chencn/LDoDNS/releases/download/v1/a.exe";
+        assert_eq!(
+            candidate_urls(direct, true),
+            vec![format!("https://gh-proxy.com/{direct}"), direct.to_string()]
+        );
+        assert_eq!(candidate_urls(direct, false), vec![direct.to_string()]);
+        let other = "https://example.com/a.exe";
+        assert_eq!(candidate_urls(other, true), vec![other.to_string()]);
+        let already = format!("https://gh-proxy.com/{direct}");
+        assert_eq!(candidate_urls(&already, true), vec![already]);
+    }
 
     #[test]
     fn compares_versions() {
@@ -423,6 +594,29 @@ mod tests {
         let item = parse_feed(xml).unwrap().unwrap();
         assert_eq!(item.version, "1.2.3");
         assert_eq!(item.length, 12);
+    }
+
+    #[test]
+    fn reads_and_removes_install_failure_record() {
+        let dir =
+            std::env::temp_dir().join(format!("ldodns-update-failure-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let setup = dir.join("LDoDNS-1.0.1-windows-x64-setup.exe");
+        let record = dir.join(super::INSTALL_FAILURE_FILE);
+        let sha = "ab".repeat(32);
+        let payload = format!(
+            r#"{{"error":"installer failed","version":"1.0.1","setup":{},"sha256":"{sha}"}}"#,
+            serde_json::to_string(&setup).unwrap()
+        );
+        std::fs::write(&record, payload).unwrap();
+        let failure = super::take_install_failure(&dir).expect("failure record should parse");
+        assert_eq!(failure.error, "installer failed");
+        assert_eq!(failure.downloaded.version, "1.0.1");
+        assert_eq!(failure.downloaded.path, setup);
+        assert_eq!(failure.downloaded.sha256, [0xab; 32]);
+        assert!(!record.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

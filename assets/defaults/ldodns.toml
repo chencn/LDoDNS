@@ -79,3 +79,4 @@ ca_common_name = "LDoDNS Root CA"
 server_common_name = "linux.do"
 
 theme = "light"
+update_accelerate = true
