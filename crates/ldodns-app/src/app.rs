@@ -6,14 +6,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use cpui::accesskit::Role;
 use cpui::{
-    App, AppControl, Appearance, Color, ColorStop, CursorIcon, Edges, FillRule, Font, Frame,
-    GradientShape, IconName, Options, Path as UiPath, Rect, Sizing, Theme, ToastPosition, Ui,
-    Waker, Window,
+    App, AppControl, Appearance, Bitmap, Color, ColorStop, CursorIcon, FillRule, Font, Frame,
+    GradientShape, IconName, LineCap, Locale, Options, Path as UiPath, Rect, Sizing, StrokeStyle,
+    Theme, Ui, Waker, Window,
 };
 use cpui_desktop::{Acquired, SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
 use ldodns_core::config::AppConfig;
@@ -27,6 +27,10 @@ use ldodns_version::VERSION;
 const APP_ID: &str = "io.linuxdo.ldodns";
 const ICON_BYTES: &[u8] = include_bytes!("../../../assets/icons/ldodns-64.png");
 const TAG_BACKDROP: u32 = 0;
+/// 标题栏提示停留 30 秒后自动消失。
+const TITLE_NOTICE_DURATION: Duration = Duration::from_secs(15);
+/// 普通提示停留 4 秒后自动消失。
+const TOAST_DURATION: Duration = Duration::from_secs(4);
 
 #[derive(Debug)]
 enum Event {
@@ -39,6 +43,10 @@ enum Event {
     UpdateChecked(Result<Option<Item>, String>),
     UpdateDownloaded(Result<Downloaded, String>),
     UpdateLaunch(Result<(), String>),
+    AutostartDone {
+        enabled: bool,
+        result: Result<(), String>,
+    },
 }
 
 enum UpdateUi {
@@ -57,6 +65,26 @@ enum Page {
     Settings,
 }
 
+/// 首页大按钮的展示状态，区分启动、停止、运行与其他后台动作。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActionPhase {
+    Idle,
+    Starting,
+    Stopping,
+    Running,
+    Working,
+}
+
+fn action_phase(running: bool, busy: Option<&'static str>) -> ActionPhase {
+    match busy {
+        Some("start") => ActionPhase::Starting,
+        Some("stop") => ActionPhase::Stopping,
+        Some(_) => ActionPhase::Working,
+        None if running => ActionPhase::Running,
+        None => ActionPhase::Idle,
+    }
+}
+
 struct LdodnsApp {
     paths: AppPaths,
     config_path: PathBuf,
@@ -65,6 +93,8 @@ struct LdodnsApp {
     status: ServiceState,
     logs: Vec<String>,
     busy: Option<&'static str>,
+    /// 开机自启动计划任务正在后台创建或删除。
+    autostart_busy: bool,
     lease_active: Arc<AtomicBool>,
     sender: Sender<Event>,
     receiver: Receiver<Event>,
@@ -77,15 +107,42 @@ struct LdodnsApp {
     _instance: SingleInstance,
     tray: Option<Tray>,
     update: UpdateUi,
+    app_icon: Option<Bitmap>,
     auto_start_pending: bool,
     /// 由开机自启/更新后恢复启动：窗口直接在托盘启动；用户点击托盘或二次启动激活时取消。
     start_in_tray: bool,
-    toast: Option<String>,
+    toast: Option<(String, Instant)>,
+    /// 首页标题栏中央的临时文字提示及其出现时间。
+    title_notice: Option<(String, Instant)>,
     /// 网络设置草稿：输入阶段不落盘，点击保存或切换开关时统一提交。
     edge_draft: String,
 }
 
 impl LdodnsApp {
+    fn show_toast(&mut self, text: impl Into<String>) {
+        self.toast = Some((text.into(), Instant::now()));
+    }
+
+    /// 统一拦截重复动作：已有动作未完成时静默忽略，避免连点重复拉起线程。
+    fn begin_action(&mut self, action: &'static str) -> bool {
+        if self.busy.is_some() {
+            return false;
+        }
+        self.title_notice = None;
+        self.busy = Some(action);
+        if action == "start" {
+            self.lease_active.store(true, Ordering::SeqCst);
+        }
+        self.send_action(action);
+        true
+    }
+
+    fn quit_application(&mut self, app: &mut AppControl<'_>) {
+        self.lease_active.store(false, Ordering::SeqCst);
+        let _ = state::clear_ui_lease(&self.paths);
+        app.quit();
+    }
+
     fn send_action(&self, action: &'static str) {
         let Some(waker) = self.waker.clone() else {
             return;
@@ -153,6 +210,9 @@ impl LdodnsApp {
     }
 
     fn trigger_launch_update(&mut self) {
+        if self.busy.is_some() {
+            return;
+        }
         let UpdateUi::Ready(downloaded) = &self.update else {
             return;
         };
@@ -176,10 +236,34 @@ impl LdodnsApp {
         });
     }
 
-    fn save_config(&mut self, ui: &mut Ui<'_>) {
+    fn save_config(&mut self, _ui: &mut Ui<'_>) {
         if let Err(err) = save_config(&self.config_path, &self.config) {
-            ui.toast(format!("保存配置失败：{err:#}"));
+            self.show_toast(format!("保存配置失败：{err:#}"));
         }
+    }
+
+    /// 开机自启动的注册表/计划任务操作放到后台线程，避免阻塞界面点击反馈。
+    fn start_autostart_toggle(&mut self, enabled: bool) -> bool {
+        if self.autostart_busy {
+            return false;
+        }
+        let Some(waker) = self.waker.clone() else {
+            return false;
+        };
+        self.autostart_busy = true;
+        let sender = self.sender.clone();
+        let config_path = self.config_path.clone();
+        thread::spawn(move || {
+            let result = if enabled {
+                ldodns_platform::autostart::enable(&config_path)
+            } else {
+                ldodns_platform::autostart::disable()
+            }
+            .map_err(|err| format!("{err:#}"));
+            let _ = sender.send(Event::AutostartDone { enabled, result });
+            waker.wake();
+        });
+        true
     }
 
     fn handle_update_checked(&mut self, result: Result<Option<Item>, String>) {
@@ -189,16 +273,16 @@ impl LdodnsApp {
                     self.update = UpdateUi::Available(item);
                 } else {
                     self.update = UpdateUi::Idle;
-                    self.toast = Some("当前已是最新版本".to_string());
+                    self.show_toast("当前已是最新版本");
                 }
             }
             Ok(None) => {
                 self.update = UpdateUi::Idle;
-                self.toast = Some("当前已是最新版本".to_string());
+                self.show_toast("当前已是最新版本");
             }
             Err(err) => {
                 self.update = UpdateUi::Error(err.clone());
-                self.toast = Some(format!("检查更新失败：{err}"));
+                self.show_toast(format!("检查更新失败：{err}"));
             }
         }
     }
@@ -256,20 +340,13 @@ impl LdodnsApp {
         }
         if click_action && self.busy.is_none() {
             if running {
-                if ui
-                    .alert_dialog("confirm-stop", "停止加速？")
-                    .description("将恢复 hosts。")
-                    .confirm("停止")
-                    .danger()
-                    .confirmed()
-                {
-                    self.busy = Some("stop");
-                    self.send_action("stop");
+                // 单击“加速中”直接开始停止加速，进行中状态显示为“停止加速中”。
+                if self.begin_action("stop") {
+                    ui.request_repaint();
                 }
-            } else {
-                self.busy = Some("start");
-                self.lease_active.store(true, Ordering::SeqCst);
-                self.send_action("start");
+            } else if self.begin_action("start") {
+                // 动作状态在本次绘制之后才写入，主动请求下一帧立即显示“正在启动”和动画。
+                ui.request_repaint();
             }
         }
     }
@@ -504,20 +581,21 @@ impl LdodnsApp {
             if next != self.config.edge_node {
                 self.config.edge_node = next;
                 self.save_config(ui);
-                self.toast = Some("网络设置已保存".to_string());
+                self.show_toast("网络设置已保存");
             }
         }
         if ipv6_changed {
             self.save_config(ui);
-            self.toast = Some("网络设置已保存".to_string());
+            self.show_toast("网络设置已保存");
         }
     }
 
     fn ui_system_card(&mut self, ui: &mut Ui<'_>) {
         let mut autostart = self.config.autostart;
+        let autostart_busy = self.autostart_busy;
         let mut autostart_changed = false;
         ios_section(ui, "系统", |ui| {
-            ios_row(ui, |ui| {
+            ios_row_disabled(ui, autostart_busy, |ui| {
                 ui.text("开机自启动").text_size(15.0);
                 if ui
                     .switch(&mut autostart, "")
@@ -550,89 +628,77 @@ impl LdodnsApp {
                 }
             });
         });
-        if autostart_changed {
+        if autostart_changed && !self.autostart_busy {
+            // 先立即更新开关和配置，后台线程再创建/删除计划任务，避免 PowerShell 等子进程阻塞界面。
             self.config.autostart = autostart;
-            let result = if autostart {
-                ldodns_platform::autostart::enable(&self.config_path)
-            } else {
-                ldodns_platform::autostart::disable()
-            };
-            match result {
-                Ok(()) => {
-                    self.save_config(ui);
-                    self.toast = Some(
-                        if autostart {
-                            "已开启开机自启动"
-                        } else {
-                            "已关闭开机自启动"
-                        }
-                        .to_string(),
-                    );
-                }
-                Err(err) => {
-                    // 计划任务创建/删除失败时回滚内存状态，避免开关仍显示为成功。
-                    self.config.autostart = !autostart;
-                    self.toast = Some(format!("设置开机自启动失败：{err:#}"));
-                }
+            self.save_config(ui);
+            if !self.start_autostart_toggle(autostart) {
+                self.config.autostart = !autostart;
+                self.show_toast("开机自启动正在处理中，请稍后重试");
             }
+            ui.request_repaint();
         }
     }
 
     fn ui_tools_card(&mut self, ui: &mut Ui<'_>) {
         ios_section(ui, "维护", |ui| {
-            if ios_action_row(ui, "恢复 hosts", false)
-                && self.busy.is_none()
-                && ui
-                    .alert_dialog("confirm-restore-hosts", "恢复 hosts？")
-                    .description("将覆盖当前 hosts。")
-                    .confirm("恢复")
-                    .danger()
-                    .confirmed()
-            {
-                self.busy = Some("restore_hosts");
-                self.send_action("restore_hosts");
+            if ios_action_row(ui, "恢复 hosts", false) && self.busy.is_none() {
+                ui.open_dialog("confirm-restore-hosts");
             }
             ios_divider(ui);
-            if ios_action_row(ui, "清理 hosts", false)
-                && self.busy.is_none()
-                && ui
-                    .alert_dialog("confirm-clean-hosts", "清理 hosts？")
-                    .description("仅移除 LDoDNS 管理的条目。")
-                    .confirm("清理")
-                    .danger()
-                    .confirmed()
-            {
-                self.busy = Some("clean_hosts");
-                self.send_action("clean_hosts");
+            if ios_action_row(ui, "清理 hosts", false) && self.busy.is_none() {
+                ui.open_dialog("confirm-clean-hosts");
             }
             ios_divider(ui);
-            if ios_action_row(ui, "卸载根证书", false)
-                && self.busy.is_none()
-                && ui
-                    .alert_dialog("confirm-uninstall-cert", "卸载根证书？")
-                    .description("浏览器将不再信任本地证书。")
-                    .confirm("卸载")
-                    .danger()
-                    .confirmed()
-            {
-                self.busy = Some("uninstall_cert");
-                self.send_action("uninstall_cert");
+            if ios_action_row(ui, "卸载根证书", false) && self.busy.is_none() {
+                ui.open_dialog("confirm-uninstall-cert");
             }
         });
         ios_section(ui, "危险操作", |ui| {
-            if ios_action_row(ui, "清理环境", true)
-                && self.busy.is_none()
-                && ui
-                    .alert_dialog("confirm-cleanup", "彻底恢复？")
+            if ios_action_row(ui, "清理环境", true) && self.busy.is_none() {
+                ui.open_dialog("confirm-cleanup");
+            }
+        });
+
+        let confirmed = [
+            (
+                "restore_hosts",
+                ui.alert_dialog("confirm-restore-hosts", "恢复 hosts？")
+                    .description("将覆盖当前 hosts。")
+                    .confirm("恢复")
+                    .danger()
+                    .confirmed(),
+            ),
+            (
+                "clean_hosts",
+                ui.alert_dialog("confirm-clean-hosts", "清理 hosts？")
+                    .description("仅移除 LDoDNS 管理的条目。")
+                    .confirm("清理")
+                    .danger()
+                    .confirmed(),
+            ),
+            (
+                "uninstall_cert",
+                ui.alert_dialog("confirm-uninstall-cert", "卸载根证书？")
+                    .description("浏览器将不再信任本地证书。")
+                    .confirm("卸载")
+                    .danger()
+                    .confirmed(),
+            ),
+            (
+                "cleanup",
+                ui.alert_dialog("confirm-cleanup", "彻底恢复？")
                     .description("将停止加速并清理所有运行时数据。")
                     .confirm("彻底恢复")
                     .danger()
-                    .confirmed()
-            {
-                self.busy = Some("cleanup");
-                self.send_action("cleanup");
+                    .confirmed(),
+            ),
+        ];
+        for (action, done) in confirmed {
+            if done && self.busy.is_none() {
+                self.begin_action(action);
             }
-        });
+        }
     }
 
     fn ui_update_card(&mut self, ui: &mut Ui<'_>) {
@@ -655,9 +721,9 @@ impl LdodnsApp {
                 });
             } else if ios_action_row(ui, "检查更新", false) {
                 if !ldodns_update::enabled() {
-                    self.toast = Some("当前构建未启用自动更新通道".to_string());
+                    self.show_toast("当前构建未启用自动更新通道");
                 } else if !ldodns_update::is_installed() {
-                    self.toast = Some("仅安装版支持自动更新".to_string());
+                    self.show_toast("仅安装版支持自动更新");
                 } else {
                     self.trigger_check_update();
                 }
@@ -673,6 +739,33 @@ impl LdodnsApp {
                 });
             }
         });
+    }
+
+    fn ui_toast(&self, ui: &mut Ui<'_>) {
+        let Some((text, _)) = &self.toast else {
+            return;
+        };
+        let theme = ui.theme();
+        let surface = if theme.is_dark() {
+            Color::hex(0x242B3B).alpha(0.94)
+        } else {
+            Color::hex(0xFFFFFF).alpha(0.94)
+        };
+        ui.row()
+            .absolute()
+            .right(16)
+            .top(48)
+            .max_w(280)
+            .items_center()
+            .px(12)
+            .py(8)
+            .rounded(14)
+            .bg(surface)
+            .border(1.0, glass_border(&theme))
+            .shadow(18, 5, glass_shadow(&theme))
+            .children(|ui| {
+                ui.text(text).text_size(13.0).text_color(theme.foreground);
+            });
     }
 
     fn ui_logs_card(&mut self, ui: &mut Ui<'_>) {
@@ -701,21 +794,29 @@ impl App for LdodnsApp {
         if !self.started || ui.window() != Window::MAIN {
             return;
         }
-        // 通知统一从内容区右上角出现，避开自绘标题栏和窗口控制按钮。
-        ui.set_toast_position(ToastPosition::TopRight);
-        ui.set_toast_insets(Edges {
-            top: 48.0,
-            ..Edges::default()
-        });
         // close_requested 返回 false 后 runner 不会调用 update，只在下一帧重绘，因此隐藏动作放在 ui 帧内。
         if self.pending_hide {
             self.pending_hide = false;
             ui.hide_window();
             return;
         }
-        if let Some(text) = self.toast.take() {
-            ui.toast(text);
+        if let Some((_, shown_at)) = &self.toast {
+            let elapsed = shown_at.elapsed();
+            if elapsed >= TOAST_DURATION {
+                self.toast = None;
+            } else {
+                ui.request_repaint_after(TOAST_DURATION - elapsed);
+            }
         }
+        if let Some((_, shown_at)) = &self.title_notice {
+            let elapsed = shown_at.elapsed();
+            if elapsed >= TITLE_NOTICE_DURATION {
+                self.title_notice = None;
+            } else {
+                ui.request_repaint_after(TITLE_NOTICE_DURATION - elapsed);
+            }
+        }
+        let title_notice = self.title_notice.as_ref().map(|(text, _)| text.clone());
 
         ui.stack().fill().children(|ui| {
             ui.custom_area(TAG_BACKDROP, Sizing::FILL, Sizing::FILL)
@@ -733,16 +834,25 @@ impl App for LdodnsApp {
                     .drag_window()
                     .children(|ui| {
                         if self.page == Page::Launcher {
-                            ui.row()
-                                .w_fill()
-                                .items_center()
-                                .justify_between()
-                                .children(|ui| {
-                                    ui.row().gap(8).items_center().children(|ui| {
-                                        brand_mark(ui);
-                                        ui.text("LDoDNS").font_bold().text_size(15);
-                                    });
-                                    ui.row().gap(2).items_center().children(|ui| {
+                            ui.row().w_fill().items_center().children(|ui| {
+                                ui.row().w(88.0).gap(8).items_center().children(|ui| {
+                                    if let Some(icon) = &self.app_icon {
+                                        ui.image(icon).size(18.0, 18.0);
+                                    }
+                                    ui.text("LDoDNS").font_bold().text_size(15);
+                                });
+                                ui.row().w_fill().justify_center().children(|ui| {
+                                    if let Some(notice) = &title_notice {
+                                        let color = ui.theme().foreground.alpha(0.78);
+                                        ui.text(notice).font_bold().text_size(13).text_color(color);
+                                    }
+                                });
+                                ui.row()
+                                    .w(88.0)
+                                    .gap(2)
+                                    .items_center()
+                                    .justify_end()
+                                    .children(|ui| {
                                         if window_control(ui, WindowControl::Minimize) {
                                             ui.minimize_window();
                                         }
@@ -750,7 +860,7 @@ impl App for LdodnsApp {
                                             ui.request_close();
                                         }
                                     });
-                                });
+                            });
                         } else {
                             ui.row().w(74.0).items_center().children(|ui| {
                                 if back_glass_button(ui) {
@@ -794,6 +904,7 @@ impl App for LdodnsApp {
                     Page::Settings => self.ui_settings(ui),
                 }
             });
+            self.ui_toast(ui);
         });
     }
 
@@ -819,9 +930,7 @@ impl App for LdodnsApp {
 
     fn update(&mut self, app: &mut AppControl<'_>) {
         if self.quitting {
-            self.lease_active.store(false, Ordering::SeqCst);
-            let _ = state::clear_ui_lease(&self.paths);
-            app.quit();
+            self.quit_application(app);
             return;
         }
         if !self.started {
@@ -830,7 +939,7 @@ impl App for LdodnsApp {
             self.waker = Some(waker.clone());
             self._instance.wake_with(waker.clone());
 
-            if let Ok(bitmap) = cpui::Bitmap::from_png(ICON_BYTES) {
+            if let Some(bitmap) = self.app_icon.clone() {
                 match Tray::new(APP_ID, &bitmap) {
                     Ok(tray) => {
                         let menu = TrayMenu::new()
@@ -845,8 +954,8 @@ impl App for LdodnsApp {
                     Err(err) => eprintln!("tray unavailable: {err}"),
                 }
             }
-            let icon = cpui::Bitmap::from_png(ICON_BYTES).ok();
             let mut options = Options::new("LDoDNS")
+                .locale(Locale::zh_cn())
                 .size(760.0, 560.0)
                 .min_size(600.0, 460.0)
                 .resizable(true)
@@ -854,7 +963,7 @@ impl App for LdodnsApp {
                 .centered()
                 .visible(!self.start_in_tray)
                 .app_id(APP_ID);
-            if let Some(icon) = icon {
+            if let Some(icon) = self.app_icon.clone() {
                 options = options.icon(icon);
             }
             app.open_window(Window::MAIN, options);
@@ -940,9 +1049,7 @@ impl App for LdodnsApp {
             if self.auto_start_pending {
                 self.auto_start_pending = false;
                 if !self.status.running && self.busy.is_none() {
-                    self.busy = Some("start");
-                    self.lease_active.store(true, Ordering::SeqCst);
-                    self.send_action("start");
+                    self.begin_action("start");
                 }
             }
         }
@@ -984,14 +1091,18 @@ impl App for LdodnsApp {
 
         while let Ok(event) = self.receiver.try_recv() {
             match event {
-                Event::Status(status) => self.status = status,
+                Event::Status(status) => {
+                    if self.busy.is_none() {
+                        self.status = status;
+                    }
+                }
                 Event::Logs(logs) => self.logs = logs,
                 Event::UpdateChecked(result) => self.handle_update_checked(result),
                 Event::UpdateDownloaded(result) => match result {
                     Ok(downloaded) => self.update = UpdateUi::Ready(downloaded),
                     Err(err) => {
                         self.update = UpdateUi::Error(err.clone());
-                        self.toast = Some(format!("下载更新失败：{err}"));
+                        self.show_toast(format!("下载更新失败：{err}"));
                     }
                 },
                 Event::UpdateLaunch(result) => {
@@ -1000,11 +1111,42 @@ impl App for LdodnsApp {
                         Ok(()) => self.quitting = true,
                         Err(err) => {
                             self.update = UpdateUi::Error(err.clone());
-                            self.toast = Some(format!("启动更新失败：{err}"));
+                            self.show_toast(format!("启动更新失败：{err}"));
+                        }
+                    }
+                }
+                Event::AutostartDone { enabled, result } => {
+                    self.autostart_busy = false;
+                    match result {
+                        Ok(()) => {
+                            self.show_toast(if enabled {
+                                "已开启开机自启动"
+                            } else {
+                                "已关闭开机自启动"
+                            });
+                        }
+                        Err(err) => {
+                            // 计划任务或注册表更新失败时回滚开关状态，避免显示为已生效。
+                            self.config.autostart = !enabled;
+                            let _ = save_config(&self.config_path, &self.config);
+                            self.show_toast(format!("设置开机自启动失败：{err}"));
                         }
                     }
                 }
                 Event::ActionDone { action, result } => {
+                    // 动作线程已经完成状态文件/进程收尾，先同步真实状态再解除 busy，
+                    // 避免停止成功后轮询还没刷新，界面先闪回“加速中”再变“开始加速”。
+                    if let Ok(status) = state::refresh(&self.paths) {
+                        self.status = status;
+                    }
+                    if result.is_ok() {
+                        if action == "stop" || action == "cleanup" {
+                            self.status.running = false;
+                            self.status.pid = None;
+                        } else if action == "start" {
+                            self.status.running = true;
+                        }
+                    }
                     if self.busy == Some(action) {
                         self.busy = None;
                     }
@@ -1016,7 +1158,12 @@ impl App for LdodnsApp {
                                 self.lease_active.store(false, Ordering::SeqCst);
                                 let _ = state::clear_ui_lease(&self.paths);
                             }
-                            self.toast = Some(format!("{}完成", action_label(action)));
+                            let msg = format!("{}完成", action_label(action));
+                            if matches!(action, "start" | "stop") {
+                                self.title_notice = Some((msg, Instant::now()));
+                            } else {
+                                self.show_toast(msg);
+                            }
                         }
                         Err(err) => {
                             if action == "start" {
@@ -1029,11 +1176,16 @@ impl App for LdodnsApp {
                                     app.focus_window(Window::MAIN);
                                 }
                             }
-                            self.toast = Some(format!("{}失败：{}", action_label(action), err))
+                            self.show_toast(format!("{}失败：{}", action_label(action), err));
                         }
                     }
                 }
             }
+        }
+
+        // 托盘退出或更新退出可能在本帧内才设置 quitting；立即收尾，避免等下一次事件（表现为需要点两次）。
+        if self.quitting {
+            self.quit_application(app);
         }
     }
 }
@@ -1087,6 +1239,10 @@ fn ios_group(ui: &mut Ui<'_>, children: impl FnOnce(&mut Ui<'_>)) {
 }
 
 fn ios_row(ui: &mut Ui<'_>, children: impl FnOnce(&mut Ui<'_>)) {
+    ios_row_disabled(ui, false, children);
+}
+
+fn ios_row_disabled(ui: &mut Ui<'_>, disabled: bool, children: impl FnOnce(&mut Ui<'_>)) {
     ui.row()
         .w_fill()
         .min_h(50.0)
@@ -1095,6 +1251,7 @@ fn ios_row(ui: &mut Ui<'_>, children: impl FnOnce(&mut Ui<'_>)) {
         .gap(12)
         .px(16)
         .py(9)
+        .disabled(disabled)
         .children(children);
 }
 
@@ -1343,17 +1500,26 @@ fn back_glass_button(ui: &mut Ui<'_>) -> bool {
 
 /// 首页中央的大按钮：开始/停止二合一，用自绘渐变圆盘呈现阳光感与运行状态。
 fn big_action_button(ui: &mut Ui<'_>, running: bool, busy: Option<&'static str>) -> bool {
-    let loading = busy.is_some();
-    let label = if busy == Some("stop") {
-        "正在停止"
-    } else if loading {
-        "正在启动"
-    } else if running {
-        "停止加速"
-    } else {
-        "开始加速"
+    let phase = action_phase(running, busy);
+    let clickable = matches!(phase, ActionPhase::Idle | ActionPhase::Running);
+    let label = match phase {
+        ActionPhase::Starting => "正在启动",
+        ActionPhase::Stopping => "停止加速中",
+        ActionPhase::Working => "处理中",
+        ActionPhase::Running => "加速中",
+        ActionPhase::Idle => "开始加速",
     };
     let dark = ui.theme().is_dark();
+    let now = ui.elapsed().as_secs_f32();
+    if phase != ActionPhase::Idle {
+        // 启动/停止需要快速反馈，运行态用较低帧率绘制呼吸与扩散环，避免常驻高占用。
+        let delay = if phase == ActionPhase::Running {
+            50
+        } else {
+            16
+        };
+        ui.request_repaint_after(Duration::from_millis(delay));
+    }
     let response = ui
         .canvas(264.0, 264.0)
         .rounded(132.0)
@@ -1363,35 +1529,58 @@ fn big_action_button(ui: &mut Ui<'_>, running: bool, busy: Option<&'static str>)
             let (w, h) = p.size();
             let (cx, cy) = (w / 2.0, h / 2.0);
             let response = p.response();
-            let hovered = response.hovered() && !loading;
-            let pressed = response.pressed() && !loading;
-            let scale = if pressed {
+            let hovered = response.hovered() && clickable;
+            let pressed = response.pressed() && clickable;
+            let active = phase != ActionPhase::Idle;
+            let running_phase = phase == ActionPhase::Running;
+            let breath = if active {
+                let speed = if running_phase { 2.4 } else { 5.0 };
+                (now * speed).sin() * 0.5 + 0.5
+            } else {
+                0.0
+            };
+            let mut scale = if pressed {
                 0.97
             } else if hovered {
                 1.025
             } else {
                 1.0
             };
+            if running_phase {
+                scale += breath * 0.012;
+            } else if matches!(phase, ActionPhase::Starting | ActionPhase::Stopping) {
+                scale += breath * 0.008;
+            }
             let r = 94.0 * scale;
 
-            let (glow, c0, c1, c2, ink) = if running {
-                if pressed {
-                    (0x45D68D, 0xA8E8C8, 0x4CD698, 0x14965F, 0x083B26)
-                } else if hovered {
-                    (0x5FE0A1, 0xE4FFF0, 0x94F2C2, 0x2BC482, 0x083B26)
-                } else {
-                    (0x45D68D, 0xD8FFE9, 0x7CEBB5, 0x22B573, 0x0B4028)
+            let (glow, c0, c1, c2, ink) = match phase {
+                ActionPhase::Running => {
+                    if pressed {
+                        (0x45D68D, 0xA8E8C8, 0x4CD698, 0x14965F, 0x083B26)
+                    } else if hovered {
+                        (0x5FE0A1, 0xE4FFF0, 0x94F2C2, 0x2BC482, 0x083B26)
+                    } else {
+                        (0x45D68D, 0xD8FFE9, 0x7CEBB5, 0x22B573, 0x0B4028)
+                    }
                 }
-            } else if pressed {
-                (0xFFB347, 0xFFE39A, 0xFFB347, 0xE2711F, 0x4A2506)
-            } else if hovered {
-                (0xFFC563, 0xFFF7CF, 0xFFD06B, 0xFF9838, 0x4A2506)
-            } else {
-                (0xFFB347, 0xFFF3B8, 0xFFC15A, 0xFF8A2B, 0x4A2506)
+                ActionPhase::Stopping => {
+                    // 停止使用暖珊瑚色，和橙色的启动状态区分开。
+                    (0xFF7A5C, 0xFFE4D8, 0xFF9A7E, 0xDA533C, 0x4A1509)
+                }
+                ActionPhase::Idle | ActionPhase::Starting | ActionPhase::Working => {
+                    if pressed {
+                        (0xFFB347, 0xFFE39A, 0xFFB347, 0xE2711F, 0x4A2506)
+                    } else if hovered {
+                        (0xFFC563, 0xFFF7CF, 0xFFD06B, 0xFF9838, 0x4A2506)
+                    } else {
+                        (0xFFB347, 0xFFF3B8, 0xFFC15A, 0xFF8A2B, 0x4A2506)
+                    }
+                }
             };
 
-            let halo = if dark { 0.24 } else { 0.30 };
-            let halo_r = 128.0;
+            let halo =
+                (if dark { 0.24 } else { 0.30 }) * if active { 0.82 + 0.18 * breath } else { 1.0 };
+            let halo_r = 128.0 + if running_phase { breath * 2.0 } else { 0.0 };
             p.fill_gradient(
                 Rect::new(cx - halo_r, cy - halo_r, halo_r * 2.0, halo_r * 2.0),
                 halo_r,
@@ -1403,6 +1592,16 @@ fn big_action_button(ui: &mut Ui<'_>, running: bool, busy: Option<&'static str>)
                     ColorStop::new(Color::hex(glow).alpha(0.0), 1.0),
                 ],
             );
+
+            // 运行态用向外扩散的绿色波纹表示持续加速，与启动/停止的单段旋转环区分。
+            if running_phase {
+                for index in 0..2 {
+                    let progress = (now * 0.55 + index as f32 * 0.5).fract();
+                    let ring_r = r + 3.0 + progress * 28.0;
+                    let alpha = (1.0 - progress).powf(1.7) * if dark { 0.42 } else { 0.58 };
+                    p.circle((cx, cy), ring_r, 2.4, Color::hex(glow).alpha(alpha));
+                }
+            }
 
             p.fill_gradient(
                 Rect::new(cx - r, cy - r, r * 2.0, r * 2.0),
@@ -1437,8 +1636,49 @@ fn big_action_button(ui: &mut Ui<'_>, running: bool, busy: Option<&'static str>)
                 Color::hex(0xFFFFFF).alpha(if dark { 0.34 } else { 0.70 }),
             );
 
+            // 启动/停止/其他后台动作：外圈轨道加旋转弧线，启动顺时针、停止逆时针。
+            if matches!(
+                phase,
+                ActionPhase::Starting | ActionPhase::Stopping | ActionPhase::Working
+            ) {
+                let ring_r = r + 15.0;
+                let track = if dark {
+                    Color::hex(0xFFFFFF).alpha(0.16)
+                } else {
+                    Color::hex(glow).alpha(0.24)
+                };
+                p.circle((cx, cy), ring_r, 6.0, track);
+                let (start, sweep) = match phase {
+                    ActionPhase::Starting => (now * 5.0, 1.7),
+                    ActionPhase::Stopping => (-now * 5.0, 1.7),
+                    _ => (now * 4.0, 1.3),
+                };
+                // 浅色背景下用同色系深色弧线，避免奶白弧线融进浅色玻璃背景。
+                let ring_color = if dark {
+                    Color::hex(0xFFF8E0).alpha(0.96)
+                } else {
+                    match phase {
+                        ActionPhase::Stopping => Color::hex(0xD94F3A),
+                        _ => Color::hex(0xF07A1A),
+                    }
+                };
+                let mut arc = UiPath::new();
+                let steps = 28;
+                for index in 0..=steps {
+                    let t = index as f32 / steps as f32;
+                    let angle = start + sweep * t;
+                    let (px, py) = (cx + ring_r * angle.cos(), cy + ring_r * angle.sin());
+                    if index == 0 {
+                        arc.move_to(px, py);
+                    } else {
+                        arc.line_to(px, py);
+                    }
+                }
+                p.stroke_path(&arc, StrokeStyle::new(6.0).cap(LineCap::Round), ring_color);
+            }
+
             let ink = Color::hex(ink);
-            if !loading {
+            if matches!(phase, ActionPhase::Idle | ActionPhase::Running) {
                 let icon_cy = cy - 21.0;
                 if running {
                     let bar = 24.0;
@@ -1458,15 +1698,19 @@ fn big_action_button(ui: &mut Ui<'_>, running: bool, busy: Option<&'static str>)
                 }
             }
 
+            let loading = matches!(
+                phase,
+                ActionPhase::Starting | ActionPhase::Stopping | ActionPhase::Working
+            );
             let font = Font::ui(if loading { 20.0 } else { 23.0 }).bold();
             let text_w = p.measure(font, label);
             let text_y = if loading { cy - 12.0 } else { cy + 8.0 };
             p.text(font, (cx - text_w / 2.0, text_y), label, ink);
         });
-    if response.hovered() && !loading {
+    if response.hovered() && clickable {
         ui.set_cursor(CursorIcon::Pointer);
     }
-    response.clicked() && !loading
+    response.clicked() && clickable
 }
 
 fn ui_status_caption(
@@ -1479,27 +1723,41 @@ fn ui_status_caption(
     let theme = ui.theme();
     if let Some(err) = error
         && !err.is_empty()
+        && busy.is_none()
+        && !running
     {
         ui.text(err).text_sm().text_color(theme.danger);
         return;
     }
-    let (label, dot) = if let Some(kind) = busy {
+    let (label, dot, pulse) = if let Some(kind) = busy {
         (
-            if kind == "stop" {
-                "正在停止…".to_string()
-            } else {
-                "正在启动…".to_string()
+            match kind {
+                "stop" => "停止加速中…".to_string(),
+                "start" => "正在启动…".to_string(),
+                _ => "处理中…".to_string(),
             },
             theme.muted_foreground,
+            true,
         )
     } else if running {
         (
-            pid.map(|value| format!("加速中 · PID {value}"))
-                .unwrap_or_else(|| "加速中".to_string()),
+            pid.map(|value| format!("PID {value}"))
+                .unwrap_or_else(|| "运行中".to_string()),
             theme.success,
+            true,
         )
     } else {
-        ("未加速".to_string(), theme.muted_foreground.alpha(0.55))
+        (
+            "未加速".to_string(),
+            theme.muted_foreground.alpha(0.55),
+            false,
+        )
+    };
+    let dot = if pulse {
+        let breath = ui.elapsed().as_secs_f32() * 3.5;
+        dot.alpha(0.42 + 0.58 * (breath.sin() * 0.5 + 0.5))
+    } else {
+        dot
     };
     ui.row().items_center().gap(7).children(|ui| {
         ui.canvas(7.0, 7.0).pointer_events_none().paint(move |p| {
@@ -1538,23 +1796,6 @@ fn corner_icon_button(ui: &mut Ui<'_>, icon: IconName, label: &'static str) -> b
             );
         })
         .clicked()
-}
-
-fn brand_mark(ui: &mut Ui<'_>) {
-    ui.canvas(18.0, 18.0).pointer_events_none().paint(|p| {
-        let (w, h) = p.size();
-        let stops = [
-            ColorStop::new(Color::hex(0xFFF1A8), 0.0),
-            ColorStop::new(Color::hex(0xFFB347), 0.55),
-            ColorStop::new(Color::hex(0xFF7A2E), 1.0),
-        ];
-        p.fill_gradient(
-            Rect::new(0.0, 0.0, w, h),
-            w / 2.0,
-            GradientShape::Radial,
-            &stops,
-        );
-    });
 }
 
 #[derive(Clone, Copy)]
@@ -1719,6 +1960,7 @@ pub fn run(config_override: Option<PathBuf>, from_autostart: bool) -> Result<()>
     };
 
     let edge_draft = config.edge_node.clone().unwrap_or_default();
+    let app_icon = Bitmap::from_png(ICON_BYTES).ok();
     let app = LdodnsApp {
         paths,
         config_path,
@@ -1727,6 +1969,7 @@ pub fn run(config_override: Option<PathBuf>, from_autostart: bool) -> Result<()>
         status,
         logs: Vec::new(),
         busy: None,
+        autostart_busy: false,
         lease_active,
         sender,
         receiver,
@@ -1739,13 +1982,16 @@ pub fn run(config_override: Option<PathBuf>, from_autostart: bool) -> Result<()>
         _instance: instance,
         tray: None,
         update: UpdateUi::Idle,
+        app_icon,
         auto_start_pending: true,
         start_in_tray: from_autostart,
         toast: None,
+        title_notice: None,
         edge_draft,
     };
 
     let options = Options::new("LDoDNS")
+        .locale(Locale::zh_cn())
         .size(760.0, 560.0)
         .min_size(600.0, 460.0)
         .centered()

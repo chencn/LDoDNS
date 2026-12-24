@@ -34,7 +34,7 @@ pub fn append(paths: &AppPaths, level: &str, action: &str, message: &str) -> Res
     writeln!(
         file,
         "[{}] {:<5} {:<14} {}",
-        unix_timestamp_secs()?,
+        format_local_timestamp(unix_timestamp_secs()?),
         level,
         action,
         sanitize_message(message)
@@ -80,13 +80,79 @@ pub fn read_recent_lines(paths: &AppPaths, max_lines: usize) -> Result<Vec<Strin
         .skip(skip_first)
         .map(str::trim)
         .filter(|line| !line.is_empty())
-        .map(ToOwned::to_owned)
+        .map(format_log_line)
         .collect::<Vec<_>>();
 
     if lines.len() > max_lines {
         lines.drain(0..lines.len() - max_lines);
     }
     Ok(lines)
+}
+
+/// 兼容旧日志中的 `[unix秒]` 前缀，读取时统一显示为本地时间。
+fn format_log_line(line: &str) -> String {
+    let Some(rest) = line.strip_prefix('[') else {
+        return line.to_owned();
+    };
+    let Some((timestamp, suffix)) = rest.split_once(']') else {
+        return line.to_owned();
+    };
+    if timestamp.is_empty() || !timestamp.bytes().all(|byte| byte.is_ascii_digit()) {
+        return line.to_owned();
+    }
+    let Ok(unix_secs) = timestamp.parse::<u64>() else {
+        return line.to_owned();
+    };
+    format!("[{}]{}", format_local_timestamp(unix_secs), suffix)
+}
+
+#[cfg(windows)]
+fn format_local_timestamp(unix_secs: u64) -> String {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+
+    const UNIX_EPOCH_FILETIME_SECS: u64 = 11_644_473_600;
+    let Some(ticks) = unix_secs
+        .checked_add(UNIX_EPOCH_FILETIME_SECS)
+        .and_then(|secs| secs.checked_mul(10_000_000))
+    else {
+        return unix_secs.to_string();
+    };
+    let file_time = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    // SAFETY: 两个结构体均为本函数内有效的栈变量，API 仅写入其内容。
+    let converted = unsafe {
+        FileTimeToSystemTime(&file_time, &mut utc) != 0
+            && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) != 0
+    };
+    if !converted {
+        return unix_secs.to_string();
+    }
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute, local.wSecond
+    )
+}
+
+#[cfg(not(windows))]
+fn format_local_timestamp(unix_secs: u64) -> String {
+    time::OffsetDateTime::from_unix_timestamp(unix_secs as i64)
+        .map(|value| {
+            format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+                value.year(),
+                u8::from(value.month()),
+                value.day(),
+                value.hour(),
+                value.minute(),
+                value.second()
+            )
+        })
+        .unwrap_or_else(|_| unix_secs.to_string())
 }
 
 fn sanitize_message(message: &str) -> String {

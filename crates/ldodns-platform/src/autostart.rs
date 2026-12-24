@@ -1,6 +1,8 @@
 //! Windows logon task management for LDoDNS.
 
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use crate::platform::{is_elevated, run_elevated};
 use anyhow::{Context, Result, bail};
@@ -27,45 +29,19 @@ fn enable_for_exe(exe: &Path, config_path: &Path) -> Result<()> {
 }
 
 fn platform_enable(exe: &Path, config_path: &Path) -> Result<()> {
-    use std::process::Command;
-
     if !is_elevated() {
         return rerun_windows_autostart_command(exe, Some(config_path), "enable-autostart");
     }
 
     let exe = absolute_display_path(exe);
     let config = absolute_display_path(config_path);
-    let value = windows_task_action(&exe, &config);
-
-    let mut command = Command::new("schtasks");
-    command.args([
-        "/create",
-        "/tn",
-        AUTOSTART_TASK_NAME,
-        "/sc",
-        "onlogon",
-        "/rl",
-        "HIGHEST",
-        "/tr",
-        &value,
-        "/f",
-    ]);
-    hide_windows_window(&mut command);
-    let output = command.output().context("failed to invoke schtasks.exe")?;
-    if !output.status.success() {
-        bail!(
-            "schtasks /create failed: {}",
-            windows_command_message(&output)
-        );
-    }
-    configure_windows_task_settings()?;
+    let xml = windows_task_xml(&exe, &config)?;
+    create_windows_scheduled_task(&xml)?;
     remove_windows_run_entry()?;
     Ok(())
 }
 
 fn platform_disable() -> Result<()> {
-    use std::process::Command;
-
     let scheduled_task_exists = windows_scheduled_task_exists()?;
     if scheduled_task_exists && !is_elevated() {
         let exe = std::env::current_exe().context("failed to locate current executable")?;
@@ -73,16 +49,7 @@ fn platform_disable() -> Result<()> {
     }
 
     if scheduled_task_exists {
-        let mut command = Command::new("schtasks");
-        command.args(["/delete", "/tn", AUTOSTART_TASK_NAME, "/f"]);
-        hide_windows_window(&mut command);
-        let output = command.output().context("failed to invoke schtasks.exe")?;
-        if !output.status.success() {
-            bail!(
-                "schtasks /delete failed: {}",
-                windows_command_message(&output)
-            );
-        }
+        delete_windows_scheduled_task()?;
     }
 
     remove_windows_run_entry()?;
@@ -109,8 +76,6 @@ fn rerun_windows_autostart_command(
 }
 
 fn windows_scheduled_task_exists() -> Result<bool> {
-    use std::process::Command;
-
     let mut command = Command::new("schtasks");
     command.args(["/query", "/tn", AUTOSTART_TASK_NAME]);
     hide_windows_window(&mut command);
@@ -118,75 +83,244 @@ fn windows_scheduled_task_exists() -> Result<bool> {
     Ok(output.status.success())
 }
 
-fn remove_windows_run_entry() -> Result<()> {
-    use std::process::Command;
-
-    let run_key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-    // 先用退出码确认同名 Run 项是否存在，避免依赖本地化错误文本判断“未找到”。
-    let mut query = Command::new("reg");
-    query.args(["query", run_key, "/v", AUTOSTART_DISPLAY_NAME]);
-    hide_windows_window(&mut query);
-    let query_output = query.output().context("failed to invoke reg.exe")?;
-    if !query_output.status.success() {
-        return Ok(());
-    }
-
-    let mut command = Command::new("reg");
-    command.args(["delete", run_key, "/v", AUTOSTART_DISPLAY_NAME, "/f"]);
-    hide_windows_window(&mut command);
-    let output = command.output().context("failed to invoke reg.exe")?;
-    if !output.status.success() {
-        let code = output
-            .status
-            .code()
-            .map_or_else(|| "unknown".to_string(), |code| code.to_string());
-        bail!("reg delete failed (exit code {code})");
-    }
-    Ok(())
+fn create_windows_scheduled_task(xml: &str) -> Result<()> {
+    let path = write_task_xml_file(xml)?;
+    let result = (|| -> Result<()> {
+        let mut command = Command::new("schtasks");
+        command
+            .args(["/create", "/tn", AUTOSTART_TASK_NAME, "/xml"])
+            .arg(&path)
+            .arg("/f");
+        hide_windows_window(&mut command);
+        let output = command.output().context("failed to invoke schtasks.exe")?;
+        if !output.status.success() {
+            bail!(
+                "schtasks /create failed: {}",
+                windows_command_message(&output)
+            );
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_file(&path);
+    result
 }
 
-fn configure_windows_task_settings() -> Result<()> {
-    use std::process::Command;
-
-    let task_name = powershell_single_quoted(AUTOSTART_TASK_NAME);
-    let script = format!(
-        "$ErrorActionPreference = 'Stop'; \
-         $settings = New-ScheduledTaskSettingsSet \
-           -AllowStartIfOnBatteries \
-           -DontStopIfGoingOnBatteries \
-           -StartWhenAvailable \
-           -ExecutionTimeLimit (New-TimeSpan -Hours 72); \
-         Set-ScheduledTask -TaskName {task_name} -Settings $settings | Out-Null"
-    );
-
-    let mut command = Command::new("powershell");
-    command.args([
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-Command",
-        &script,
-    ]);
+fn delete_windows_scheduled_task() -> Result<()> {
+    let mut command = Command::new("schtasks");
+    command.args(["/delete", "/tn", AUTOSTART_TASK_NAME, "/f"]);
     hide_windows_window(&mut command);
-    let output = command
-        .output()
-        .context("failed to invoke powershell.exe")?;
+    let output = command.output().context("failed to invoke schtasks.exe")?;
     if !output.status.success() {
         bail!(
-            "Set-ScheduledTask settings failed: {}",
+            "schtasks /delete failed: {}",
             windows_command_message(&output)
         );
     }
     Ok(())
 }
 
-fn powershell_single_quoted(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
+fn write_task_xml_file(xml: &str) -> Result<PathBuf> {
+    let path = std::env::temp_dir().join(format!("ldodns-autostart-{}.xml", std::process::id()));
+    let mut bytes = Vec::with_capacity(xml.len() * 2 + 2);
+    bytes.extend_from_slice(&[0xFF, 0xFE]);
+    for unit in xml.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    fs::write(&path, bytes).with_context(|| format!("failed to write {}", path.display()))?;
+    Ok(path)
 }
 
-fn windows_task_action(exe: &str, config: &str) -> String {
-    format!("\"{exe}\" --config \"{config}\" {AUTOSTART_FLAG} gui")
+fn windows_task_xml(exe: &str, config: &str) -> Result<String> {
+    let sid = current_user_sid()?;
+    let sid = xml_escape(&sid);
+    let exe = xml_escape(exe);
+    let args = xml_escape(&format!("--config \"{config}\" {AUTOSTART_FLAG} gui"));
+    Ok(format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>LDoDNS autostart</Description>
+    <URI>\{task}</URI>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>{sid}</UserId>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{sid}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{exe}</Command>
+      <Arguments>{args}</Arguments>
+    </Exec>
+  </Actions>
+</Task>"#,
+        task = AUTOSTART_TASK_NAME,
+    ))
+}
+
+fn xml_escape(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&apos;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+fn current_user_sid() -> Result<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token: HANDLE = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        bail!(
+            "OpenProcessToken failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+
+    let result = (|| -> Result<String> {
+        let mut needed = 0u32;
+        unsafe {
+            GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+        }
+        if needed == 0 {
+            bail!(
+                "GetTokenInformation size failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut buffer = vec![0usize; words];
+        if unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                buffer.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            )
+        } == 0
+        {
+            bail!(
+                "GetTokenInformation failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        let user = unsafe { &*(buffer.as_ptr().cast::<TOKEN_USER>()) };
+        let mut sid_string: *mut u16 = std::ptr::null_mut();
+        if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut sid_string) } == 0 {
+            bail!(
+                "ConvertSidToStringSidW failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        let sid = unsafe { pwstr_to_string(sid_string) };
+        unsafe { LocalFree(sid_string.cast()) };
+        Ok(sid)
+    })();
+
+    unsafe { CloseHandle(token) };
+    result
+}
+
+unsafe fn pwstr_to_string(ptr: *const u16) -> String {
+    let mut len = 0usize;
+    while unsafe { *ptr.add(len) } != 0 {
+        len += 1;
+    }
+    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
+fn remove_windows_run_entry() -> Result<()> {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, RegCloseKey, RegDeleteValueW,
+        RegOpenKeyExW, RegQueryValueExW,
+    };
+
+    let subkey = wide_null(r"Software\Microsoft\Windows\CurrentVersion\Run");
+    let value_name = wide_null(AUTOSTART_DISPLAY_NAME);
+    let mut key: HKEY = std::ptr::null_mut();
+    let opened = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            KEY_QUERY_VALUE | KEY_SET_VALUE,
+            &mut key,
+        )
+    };
+    if opened != ERROR_SUCCESS {
+        return Ok(());
+    }
+
+    let mut value_type = 0u32;
+    let mut size = 0u32;
+    let query = unsafe {
+        RegQueryValueExW(
+            key,
+            value_name.as_ptr(),
+            std::ptr::null(),
+            &mut value_type,
+            std::ptr::null_mut(),
+            &mut size,
+        )
+    };
+    if query == ERROR_FILE_NOT_FOUND {
+        unsafe { RegCloseKey(key) };
+        return Ok(());
+    }
+    if query != ERROR_SUCCESS {
+        unsafe { RegCloseKey(key) };
+        return Ok(());
+    }
+
+    let deleted = unsafe { RegDeleteValueW(key, value_name.as_ptr()) };
+    unsafe { RegCloseKey(key) };
+    if deleted != ERROR_SUCCESS && deleted != ERROR_FILE_NOT_FOUND {
+        bail!("reg delete failed (code {deleted})");
+    }
+    Ok(())
+}
+
+fn wide_null(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 fn windows_command_message(output: &std::process::Output) -> String {
