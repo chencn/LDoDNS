@@ -1,0 +1,88 @@
+name: Release · Windows
+
+on:
+  workflow_call:
+    inputs:
+      source-sha:
+        required: true
+        type: string
+      arch:
+        description: x64
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+  attestations: write
+
+jobs:
+  build:
+    if: inputs.arch == 'x64'
+    runs-on: windows-2022
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: 0
+      TARGET: x86_64-pc-windows-msvc
+      PLATFORM: windows-x64
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - uses: ./.github/actions/build-setup
+        with:
+          target: ${{ env.TARGET }}
+          source-sha: ${{ inputs.source-sha }}
+      - name: Import Windows code-signing certificate
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE)) {
+            Write-Host "No signing certificate configured; skipping code signing."
+            exit 0
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+          $secure = ConvertTo-SecureString $env:WINDOWS_CERTIFICATE_PASSWORD -AsPlainText -Force
+          $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $secure
+          Remove-Item $pfx
+          "WINDOWS_CERTIFICATE_THUMBPRINT=$($cert.Thumbprint)" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - name: Configure build
+        env:
+          LDODNS_UPDATE_PRIVATE_KEY: ${{ secrets.LDODNS_UPDATE_PRIVATE_KEY }}
+        run: node release/common/config.mjs --output "$env:RUNNER_TEMP/build-config.json"
+      - name: Compile
+        run: cargo build --release --locked --target "$env:TARGET" -p ldodns
+      - name: Generate icons
+        run: cargo xtask icons "target/$env:TARGET/release/bundle/icons"
+      - name: Install NSIS
+        run: choco install nsis --version=3.11 --allow-downgrade --yes --no-progress
+      - name: Sign executable (PFX)
+        if: env.WINDOWS_CERTIFICATE_THUMBPRINT != ''
+        run: ./release/windows/sign.ps1 -Target $env:TARGET -FilePath "target/$env:TARGET/release/ldodns.exe"
+      - name: Bundle NSIS installer
+        run: pwsh -NoProfile -File release/windows/package.ps1 -Phase installers -Target "$env:TARGET"
+      - name: Sign the update feed
+        env:
+          LDODNS_UPDATE_PRIVATE_KEY: ${{ secrets.LDODNS_UPDATE_PRIVATE_KEY }}
+        run: node release/common/sign-updates.mjs --platform "$env:PLATFORM" --bundle "target/$env:TARGET/release/bundle"
+      - name: Verify installers and appcast
+        run: ./release/windows/verify.ps1 -Target $env:TARGET
+      - name: Stage release assets
+        run: node release/common/collect-assets.mjs --platform "$env:PLATFORM" --bundle "target/$env:TARGET/release/bundle" --out "$env:RUNNER_TEMP/release-assets"
+      - name: Attest Windows build provenance
+        if: github.event.repository.visibility == 'public'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ${{ runner.temp }}/release-assets/*.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-windows-x64
+          path: ${{ runner.temp }}/release-assets
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true

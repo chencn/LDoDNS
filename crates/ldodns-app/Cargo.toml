@@ -1,0 +1,22 @@
+[package]
+name = "ldodns-app"
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+cpui.workspace = true
+cpui-desktop.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+tokio.workspace = true
+ldodns-core.workspace = true
+ldodns-platform.workspace = true
+ldodns-service.workspace = true
+ldodns-update.workspace = true
+ldodns-version.workspace = true

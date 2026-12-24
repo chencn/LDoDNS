@@ -1,0 +1,10 @@
+[package]
+name = "ldodns-platform"
+edition.workspace = true
+publish.workspace = true
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+windows-sys.workspace = true

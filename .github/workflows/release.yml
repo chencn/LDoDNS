@@ -1,0 +1,87 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Existing tag to dispatch; leave empty to build the selected ref"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.release_tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  dispatch:
+    name: Dispatch release on its tag
+    if: github.repository == 'chencn/LDoDNS' && inputs.release_tag != '' && github.ref_type != 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: gh workflow run release.yml --ref "refs/tags/$RELEASE_TAG"
+
+  prepare:
+    name: Prepare shared inputs
+    if: github.repository == 'chencn/LDoDNS' && (inputs.release_tag == '' || github.ref_type == 'tag')
+    uses: ./.github/workflows/release-prepare.yml
+    with:
+      release-tag: ${{ inputs.release_tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
+
+  windows-x64:
+    name: Windows x64
+    needs: prepare
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/release-windows.yml
+    with:
+      source-sha: ${{ needs.prepare.outputs.source-sha }}
+      arch: x64
+    secrets: inherit
+
+  publish:
+    name: Assemble draft release
+    needs: [prepare, windows-x64]
+    if: needs.prepare.outputs.release-tag != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - name: Verify publication source
+        env:
+          SOURCE_SHA: ${{ needs.prepare.outputs.source-sha }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release-tag }}
+        run: node release/common/source.mjs
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Download verified release assets
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-assets-*
+          path: release-assets
+          merge-multiple: true
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release-tag }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.source-sha }}
+        run: node release/common/publish.mjs --tag "$RELEASE_TAG" --sha "$SOURCE_SHA" --dir release-assets

@@ -1,0 +1,106 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "xtask"]
+default-members = ["crates/ldodns"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[workspace.dependencies]
+anyhow = "1"
+base64 = "0.22"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+cpui = { version = "=0.4.3", features = ["png", "jpeg"] }
+cpui-desktop = "=0.4.3"
+ed25519-dalek = "2"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["server", "server-auto", "http1", "http2", "tokio"] }
+rcgen = "0.12"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "http2", "rustls-tls"] }
+rustls = { version = "0.23", features = ["ring"] }
+rustls-pemfile = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+time = { version = "0.3", default-features = false, features = ["std"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-rustls = "0.26"
+toml = "0.8"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_Security",
+    "Win32_System_IO",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_SystemInformation",
+] }
+winresource = "0.1"
+
+ldodns-app = { path = "crates/ldodns-app" }
+ldodns-core = { path = "crates/ldodns-core" }
+ldodns-platform = { path = "crates/ldodns-platform" }
+ldodns-proxy = { path = "crates/ldodns-proxy" }
+ldodns-service = { path = "crates/ldodns-service" }
+ldodns-update = { path = "crates/ldodns-update" }
+ldodns-version = { path = "crates/ldodns-version" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "warn"
+private_intra_doc_links = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"
+missing_safety_doc = "warn"
+undocumented_unsafe_blocks = "warn"
+doc_markdown = "warn"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.release]
+opt-level = 2
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[profile.release.package."*"]
+opt-level = "s"
+
+[profile.release.package.cpui-render]
+opt-level = 2
+
+[profile.release.package.ring]
+opt-level = 2
+
+[profile.release.package.rustls]
+opt-level = 2
+
+[profile.release.package.tokio]
+opt-level = 2
+
+[profile.release.package.hyper]
+opt-level = 2
+

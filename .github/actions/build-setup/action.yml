@@ -1,0 +1,38 @@
+name: Build setup
+description: Verify the source commit and install the release toolchain.
+inputs:
+  target:
+    description: Rust target triple.
+    required: true
+  source-sha:
+    description: Immutable source commit used by this build.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Verify source commit
+      shell: bash
+      env:
+        SOURCE_SHA: ${{ inputs.source-sha }}
+      run: node release/common/source.mjs
+    - uses: actions/setup-node@v4
+      with:
+        node-version: "22"
+    - name: Read the toolchain version
+      id: toolchain
+      shell: bash
+      run: |
+        version="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+        [[ -n "$version" ]] || { echo "::error::rust-toolchain.toml names no channel"; exit 1; }
+        echo "version=${version}" >> "$GITHUB_OUTPUT"
+    - uses: dtolnay/rust-toolchain@stable
+      id: rust
+      with:
+        toolchain: ${{ steps.toolchain.outputs.version }}
+        targets: ${{ inputs.target }}
+        components: rustfmt, clippy
+    - name: Use the release toolchain for later steps
+      shell: bash
+      env:
+        TOOLCHAIN: ${{ steps.rust.outputs.name }}
+      run: echo "RUSTUP_TOOLCHAIN=${TOOLCHAIN}" >> "$GITHUB_ENV"

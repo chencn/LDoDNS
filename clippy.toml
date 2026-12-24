@@ -1,0 +1,5 @@
+doc-valid-idents = ["AppImage", "ConPTY", "EdDSA", "IntelliJ", "LDoDNS", "DoH", "ECH", "NSIS", ".."]
+disallowed-methods = [
+    { path = "std::fs::canonicalize", reason = "用 ldodns_core::paths::canonicalize：Windows 上去掉 \\\\?\\ 前缀" },
+    { path = "std::path::Path::canonicalize", reason = "用 ldodns_core::paths::canonicalize：Windows 上去掉 \\\\?\\ 前缀" },
+]

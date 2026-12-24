@@ -1,0 +1,13 @@
+[package]
+name = "ldodns-service"
+edition.workspace = true
+publish.workspace = true
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+tokio.workspace = true
+ldodns-core.workspace = true
+ldodns-platform.workspace = true
+ldodns-proxy.workspace = true
