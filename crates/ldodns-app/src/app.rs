@@ -20,6 +20,7 @@ use ldodns_core::config::AppConfig;
 use ldodns_core::paths::AppPaths;
 use ldodns_core::runtime_log;
 use ldodns_core::state::{self, ServiceState};
+use ldodns_plugin::{self, InstalledPlugin};
 use ldodns_service as service;
 use ldodns_update::{Downloaded, Item};
 use ldodns_version::VERSION;
@@ -80,6 +81,7 @@ enum UpdateUi {
 enum Page {
     Launcher,
     Details,
+    Plugins,
     Settings,
 }
 
@@ -134,6 +136,8 @@ struct LdodnsApp {
     title_notice: Option<(String, Instant)>,
     /// 网络设置草稿：输入阶段不落盘，点击保存或切换开关时统一提交。
     edge_draft: String,
+    /// 已安装插件清单；只读 manifest，不加载 DLL。
+    plugins: Vec<InstalledPlugin>,
 }
 
 impl LdodnsApp {
@@ -349,6 +353,7 @@ impl LdodnsApp {
         let update = &self.update;
         let update_visible = !matches!(update, UpdateUi::Idle);
         let mut go_details = false;
+        let mut go_plugins = false;
         let mut go_settings = false;
         let mut click_action = false;
         let mut click_update = false;
@@ -378,9 +383,12 @@ impl LdodnsApp {
                     if update_visible && update_status_button(ui, update, busy.is_some()) {
                         click_update = true;
                     }
-                    // 两个入口只画图标，和背景融为一体；不显示文字或按钮底框。
+                    // 三个入口只画图标，和背景融为一体；不显示文字或按钮底框。
                     if corner_icon_button(ui, IconName::Info, "详情") {
                         go_details = true;
+                    }
+                    if corner_icon_button(ui, IconName::Plug, "插件") {
+                        go_plugins = true;
                     }
                     if corner_icon_button(ui, IconName::Settings, "设置") {
                         go_settings = true;
@@ -393,6 +401,10 @@ impl LdodnsApp {
         }
         if go_details {
             self.page = Page::Details;
+        }
+        if go_plugins {
+            self.plugins = ldodns_plugin::discover_default();
+            self.page = Page::Plugins;
         }
         if go_settings {
             self.page = Page::Settings;
@@ -541,6 +553,150 @@ impl LdodnsApp {
                     });
                 });
             });
+    }
+
+    fn ui_plugins(&mut self, ui: &mut Ui<'_>) {
+        let theme = ui.theme();
+        let plugin_busy = self.busy.is_some();
+        let mut toggle: Option<(String, bool)> = None;
+
+        ui.column()
+            .w_fill()
+            .h_fill()
+            .px(20)
+            .pt(2)
+            .pb(20)
+            .children(|ui| {
+                ui.scroll().w_fill().h_fill().children(|ui| {
+                    ui.column().w_fill().gap(22).pb(20).pr(6).children(|ui| {
+                        if self.plugins.is_empty() {
+                            ios_section(ui, "插件", |ui| {
+                                ui.column().w_fill().px(16).py(12).children(|ui| {
+                                    ui.text("未发现插件").text_sm().muted();
+                                });
+                            });
+                        } else {
+                            ios_section(ui, "已安装", |ui| {
+                                for (index, plugin) in self.plugins.iter().enumerate() {
+                                    if index > 0 {
+                                        ios_divider(ui);
+                                    }
+                                    let mut enabled = ldodns_plugin::is_enabled(
+                                        &self.config,
+                                        &plugin.manifest.id,
+                                    );
+                                    let mut changed = false;
+                                    ios_row_disabled(ui, plugin_busy, |ui| {
+                                        ui.column().gap(2).children(|ui| {
+                                            ui.row().items_center().gap(6).children(|ui| {
+                                                ui.text(&plugin.manifest.name).text_size(15.0);
+                                                if plugin.manifest.experimental {
+                                                    ui.text("实验性")
+                                                        .text_size(11.0)
+                                                        .font_bold()
+                                                        .text_color(theme.warning);
+                                                }
+                                            });
+                                            if !plugin.manifest.description.is_empty() {
+                                                ui.text(&plugin.manifest.description)
+                                                    .text_sm()
+                                                    .muted();
+                                            }
+                                            ui.text(format!("版本 {}", plugin.manifest.version))
+                                                .text_sm()
+                                                .text_color(theme.muted_foreground.alpha(0.8));
+                                        });
+                                        if ui
+                                            .switch(&mut enabled, "")
+                                            .aria_label("启用插件")
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
+                                    });
+                                    if changed {
+                                        toggle = Some((plugin.manifest.id.clone(), enabled));
+                                    }
+                                }
+                            });
+                        }
+                    });
+                });
+            });
+
+        if let Some((plugin_id, enabled)) = toggle {
+            self.set_plugin_enabled(&plugin_id, enabled, ui);
+        }
+    }
+
+    fn set_plugin_enabled(&mut self, plugin_id: &str, enabled: bool, ui: &mut Ui<'_>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(plugin) = self
+            .plugins
+            .iter()
+            .find(|plugin| plugin.manifest.id == plugin_id)
+            .cloned()
+        else {
+            self.show_toast("插件未安装或清单无效");
+            return;
+        };
+        if enabled && let Err(error) = ldodns_plugin::probe_profile(&plugin) {
+            self.show_toast(format!("插件加载失败：{error:#}"));
+            return;
+        }
+
+        if enabled {
+            self.config.plugins_enabled = true;
+            self.config
+                .plugins_active
+                .insert(plugin_id.to_string(), true);
+        } else {
+            self.config
+                .plugins_active
+                .insert(plugin_id.to_string(), false);
+            if !self.config.plugins_active.values().any(|active| *active) {
+                self.config.plugins_enabled = false;
+            }
+        }
+        self.save_config(ui);
+
+        let was_running = self.status.running || self.lease_active.load(Ordering::SeqCst);
+        if !was_running {
+            self.show_toast(if enabled {
+                format!("已开启 {}", plugin.manifest.name)
+            } else {
+                format!("已关闭 {}", plugin.manifest.name)
+            });
+            return;
+        }
+
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let sender = self.sender.clone();
+        let config_path = self.config_path.clone();
+        let paths = self.paths.clone();
+        let pid = std::process::id();
+        self.busy = Some("plugin");
+        self.title_notice = None;
+        self.lease_active.store(true, Ordering::SeqCst);
+        let _ = state::touch_ui_lease(&paths, pid);
+        thread::spawn(move || {
+            // 插件会改变 hosts、证书 SAN 与代理策略，运行中切换时重启服务使其立即生效。
+            let result = service::helper_stop(Some(config_path.clone()))
+                .and_then(|_| {
+                    let _ = state::touch_ui_lease(&paths, pid);
+                    service::helper_start(Some(config_path))
+                })
+                .map_err(|error| format!("{error:#}"));
+            let _ = sender.send(Event::ActionDone {
+                action: "plugin",
+                result,
+            });
+            waker.wake();
+        });
     }
 
     fn ui_status_card(&mut self, ui: &mut Ui<'_>) {
@@ -940,6 +1096,7 @@ impl App for LdodnsApp {
                             ui.row().w_fill().justify_center().children(|ui| {
                                 let title = match self.page {
                                     Page::Details => "详情",
+                                    Page::Plugins => "插件",
                                     Page::Settings => "设置",
                                     Page::Launcher => "LDoDNS",
                                 };
@@ -971,6 +1128,7 @@ impl App for LdodnsApp {
                 match self.page {
                     Page::Launcher => self.ui_launcher(ui),
                     Page::Details => self.ui_details(ui),
+                    Page::Plugins => self.ui_plugins(ui),
                     Page::Settings => self.ui_settings(ui),
                 }
             });
@@ -1233,7 +1391,7 @@ impl App for LdodnsApp {
                     }
                     match result {
                         Ok(()) => {
-                            if action == "start" {
+                            if action == "start" || action == "plugin" {
                                 self.lease_active.store(true, Ordering::SeqCst);
                             } else if action == "stop" || action == "cleanup" {
                                 self.lease_active.store(false, Ordering::SeqCst);
@@ -1247,7 +1405,7 @@ impl App for LdodnsApp {
                             }
                         }
                         Err(err) => {
-                            if action == "start" {
+                            if action == "start" || action == "plugin" {
                                 self.lease_active.store(false, Ordering::SeqCst);
                                 let _ = state::clear_ui_lease(&self.paths);
                                 // 托盘静默自启失败时不能把错误藏起来，恢复显示主窗口。
@@ -1279,6 +1437,7 @@ fn action_label(action: &str) -> &'static str {
         "restore_hosts" => "恢复 hosts",
         "uninstall_cert" => "卸载证书",
         "cleanup" => "清理环境",
+        "plugin" => "应用插件",
         "update" => "重启更新",
         _ => "操作",
     }
@@ -2208,6 +2367,7 @@ pub fn run(config_override: Option<PathBuf>, from_autostart: bool) -> Result<()>
         toast: None,
         title_notice: None,
         edge_draft,
+        plugins: ldodns_plugin::discover_default(),
     };
 
     let options = Options::new("LDoDNS")

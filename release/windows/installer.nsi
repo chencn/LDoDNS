@@ -70,6 +70,10 @@ Section "LDoDNS" SEC_MAIN
   File "${SOURCE}\ldodns.ico"
   File "${SOURCE}\ldodns-installation"
   AllowSkipFiles on
+  SetOutPath "$INSTDIR\plugins\github-acceleration"
+  File "${SOURCE}\plugins\github-acceleration\plugin.json"
+  File "${SOURCE}\plugins\github-acceleration\ldodns_plugin_github.dll"
+  SetOutPath "$INSTDIR"
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
   ; 配置与运行数据目录及受限 ACL。
@@ -127,6 +131,10 @@ Section "Uninstall"
   Delete "$INSTDIR\ldodns.exe"
   Delete "$INSTDIR\ldodns.ico"
   Delete "$INSTDIR\ldodns-installation"
+  Delete "$INSTDIR\plugins\github-acceleration\plugin.json"
+  Delete "$INSTDIR\plugins\github-acceleration\ldodns_plugin_github.dll"
+  RMDir "$INSTDIR\plugins\github-acceleration"
+  RMDir "$INSTDIR\plugins"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
   DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\LDoDNS"

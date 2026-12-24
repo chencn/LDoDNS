@@ -56,7 +56,7 @@ jobs:
           LDODNS_UPDATE_PRIVATE_KEY: ${{ secrets.LDODNS_UPDATE_PRIVATE_KEY }}
         run: node release/common/config.mjs --output "$env:RUNNER_TEMP/build-config.json"
       - name: Compile
-        run: cargo build --release --locked --target "$env:TARGET" -p ldodns
+        run: cargo build --release --locked --target "$env:TARGET" -p ldodns -p ldodns-plugin-github
       - name: Generate icons
         run: cargo xtask icons "target/$env:TARGET/release/bundle/icons"
       - name: Install NSIS

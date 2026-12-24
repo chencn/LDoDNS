@@ -26,6 +26,7 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use http::header::{HOST, LOCATION};
 use http::{HeaderMap, Method, Request, Response, StatusCode};
+use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::client::conn::http1 as client_http1;
@@ -136,6 +137,15 @@ const FALLBACK_RESOLVE_CACHE_TTL: Duration = Duration::from_secs(300);
 const DOH_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const DOH_REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
+
+type ProxyError = Box<dyn std::error::Error + Send + Sync>;
+type ProxyBody = UnsyncBoxBody<Bytes, ProxyError>;
+
+fn full_body(bytes: Bytes) -> ProxyBody {
+    Full::new(bytes)
+        .map_err(|never| -> ProxyError { match never {} })
+        .boxed_unsync()
+}
 
 pub async fn run_proxy(
     config: AppConfig,
@@ -287,7 +297,7 @@ async fn run_https_proxy(
 async fn redirect_handler(
     request: Request<Incoming>,
     state: Arc<AppState>,
-) -> Result<Response<Full<Bytes>>, Infallible> {
+) -> Result<Response<ProxyBody>, Infallible> {
     let host = extract_host(request.headers(), request.uri(), &state.config)
         .unwrap_or_else(|| state.config.server_common_name.clone());
     let path = request
@@ -306,14 +316,14 @@ async fn redirect_handler(
     Ok(Response::builder()
         .status(StatusCode::MOVED_PERMANENTLY)
         .header(LOCATION, location)
-        .body(Full::new(Bytes::new()))
+        .body(full_body(Bytes::new()))
         .unwrap())
 }
 
 async fn proxy_handler(
     request: Request<Incoming>,
     state: Arc<AppState>,
-) -> Result<Response<Full<Bytes>>, Infallible> {
+) -> Result<Response<ProxyBody>, Infallible> {
     let host = match extract_host(request.headers(), request.uri(), &state.config) {
         Some(host) => host,
         None => {
@@ -344,7 +354,7 @@ async fn forward_request(
     request: Request<Incoming>,
     state: &AppState,
     request_host: &str,
-) -> Result<Response<Full<Bytes>>> {
+) -> Result<Response<ProxyBody>> {
     let upstream_url = reqwest::Url::parse(&state.config.upstream)
         .with_context(|| format!("failed to parse upstream URL {}", state.config.upstream))?;
     let upstream_scheme = upstream_url.scheme().to_string();
@@ -366,27 +376,47 @@ async fn forward_request(
         .context("failed to read inbound request body")?
         .to_bytes();
 
+    let relayed_url = state.config.relay_target_url(request_host, &path_and_query);
+    let (upstream_host, upstream_path_and_query, relayed) = match relayed_url {
+        Some(target_url) => {
+            let target = reqwest::Url::parse(&target_url)
+                .with_context(|| format!("failed to parse relay URL {target_url}"))?;
+            let host = target
+                .host_str()
+                .context("relay URL is missing host")?
+                .to_string();
+            let mut path = target.path().to_string();
+            if let Some(query) = target.query() {
+                path.push('?');
+                path.push_str(query);
+            }
+            (host, path, true)
+        }
+        None => (request_host.to_string(), path_and_query.clone(), false),
+    };
+
     let upstream_response = dispatch_upstream_request(
         state,
         &upstream_scheme,
         request_host,
+        &upstream_host,
+        &upstream_path_and_query,
+        relayed,
         upstream_port,
         method,
         headers,
         body,
-        &path_and_query,
     )
     .await?;
 
     let status = upstream_response.response.status();
     let headers = upstream_response.response.headers().clone();
+    // 大文件下载直接流式回传，避免把 GitHub Release 等响应整包读进内存。
     let body = upstream_response
         .response
         .into_body()
-        .collect()
-        .await
-        .context("failed to read upstream response body")?
-        .to_bytes();
+        .map_err(|error| -> ProxyError { Box::new(error) })
+        .boxed_unsync();
 
     let mut response_builder = Response::builder().status(status);
     for (name, value) in headers.iter() {
@@ -397,7 +427,7 @@ async fn forward_request(
     }
 
     Ok(response_builder
-        .body(Full::new(body))
+        .body(body)
         .unwrap_or_else(|_| simple_response(StatusCode::BAD_GATEWAY, "failed to build response")))
 }
 
@@ -405,26 +435,29 @@ async fn dispatch_upstream_request(
     state: &AppState,
     upstream_scheme: &str,
     request_host: &str,
+    upstream_host: &str,
+    upstream_path_and_query: &str,
+    relayed: bool,
     upstream_port: u16,
     method: Method,
     headers: HeaderMap,
     body: Bytes,
-    path_and_query: &str,
 ) -> Result<UpstreamResponse> {
-    let upstream = resolve_upstream(state, request_host, upstream_port).await?;
-    let ech_config = upstream
-        .ech_config
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("ECH 强制模式：{request_host} 未提供可用的 ECH 配置"))?;
+    let upstream = resolve_upstream(state, upstream_host, upstream_port).await?;
+    let ech_config = upstream.ech_config.clone();
+    let require_ech = !relayed && !state.config.allows_optional_ech(upstream_host);
+    if ech_config.is_none() && require_ech {
+        anyhow::bail!("ECH 强制模式：{upstream_host} 未提供可用的 ECH 配置");
+    }
 
     let mut last_error = None;
     for addr in upstream.addrs.iter().copied() {
         log_upstream_debug(
             state,
-            request_host,
-            path_and_query,
+            upstream_host,
+            upstream_path_and_query,
             &format!(
-                "attempt addr={addr} scheme={upstream_scheme} ech={} edge_node={}",
+                "request_host={request_host} relayed={relayed} attempt addr={addr} scheme={upstream_scheme} ech={} edge_node={}",
                 if upstream.ech_config.is_some() {
                     "yes"
                 } else {
@@ -440,19 +473,19 @@ async fn dispatch_upstream_request(
         match send_once(
             state,
             upstream_scheme,
-            request_host,
+            upstream_host,
             None,
-            Some(ech_config.clone()),
+            ech_config.clone(),
             addr,
             method.clone(),
             headers.clone(),
             body.clone(),
-            path_and_query,
+            upstream_path_and_query,
         )
         .await
         {
             Ok(response) => {
-                remember_successful_upstream(state, request_host, upstream_port, addr).await;
+                remember_successful_upstream(state, upstream_host, upstream_port, addr).await;
                 let status = response.response.status();
                 let cf_ray = response
                     .response
@@ -468,8 +501,8 @@ async fn dispatch_upstream_request(
                     .unwrap_or("-");
                 log_upstream_debug(
                     state,
-                    request_host,
-                    path_and_query,
+                    upstream_host,
+                    upstream_path_and_query,
                     &format!(
                         "success addr={addr} protocol={} status={} cf-ray={} content-type={}",
                         response.negotiated_protocol, status, cf_ray, content_type
@@ -480,18 +513,19 @@ async fn dispatch_upstream_request(
             Err(error) => {
                 log_upstream_debug(
                     state,
-                    request_host,
-                    path_and_query,
+                    upstream_host,
+                    upstream_path_and_query,
                     &format!("failure addr={addr} error={error:#}"),
                 );
-                eprintln!("ech upstream attempt failed for {request_host} via {addr}: {error:#}");
+                eprintln!(
+                    "ech upstream attempt failed for {upstream_host} (request {request_host}, relayed={relayed}) via {addr}: {error:#}"
+                );
                 last_error = Some(error);
             }
         }
     }
 
-    Err(last_error
-        .unwrap_or_else(|| anyhow::anyhow!("ECH 强制模式：{request_host} 所有上游地址都握手失败")))
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("{upstream_host} 所有上游地址都连接失败")))
 }
 
 async fn send_once(
@@ -1594,10 +1628,10 @@ fn should_skip_response_header(header_name: &str) -> bool {
     )
 }
 
-fn simple_response(status: StatusCode, message: &str) -> Response<Full<Bytes>> {
+fn simple_response(status: StatusCode, message: &str) -> Response<ProxyBody> {
     Response::builder()
         .status(status)
-        .body(Full::new(Bytes::from(message.to_string())))
+        .body(full_body(Bytes::from(message.to_string())))
         .unwrap()
 }
 

@@ -17,6 +17,8 @@ toml.workspace = true
 tokio.workspace = true
 ldodns-core.workspace = true
 ldodns-platform.workspace = true
+ldodns-plugin.workspace = true
 ldodns-service.workspace = true
 ldodns-update.workspace = true
 ldodns-version.workspace = true
+

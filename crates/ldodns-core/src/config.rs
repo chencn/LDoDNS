@@ -47,6 +47,34 @@ pub struct AppConfig {
     pub theme: String,
     #[serde(default = "default_update_accelerate")]
     pub update_accelerate: bool,
+    /// 是否启用插件模块；默认关闭，关闭时不扫描也不加载插件 DLL。
+    #[serde(default)]
+    pub plugins_enabled: bool,
+    /// 各插件是否启用，按插件标识保存。
+    #[serde(default)]
+    pub plugins_active: BTreeMap<String, bool>,
+    /// 由已启用插件在运行时合并进来的“允许无 ECH”域名，不落盘。
+    #[serde(skip)]
+    pub plugin_optional_ech_domains: Vec<String>,
+    /// 由已启用插件在运行时合并进来的上游中继规则，不落盘。
+    #[serde(skip)]
+    pub plugin_relay: Option<PluginRelayConfig>,
+}
+
+/// 插件提供的上游中继规则。
+///
+/// `hosts` 中的域名始终经中继访问；`path_hosts` 中的域名仅在路径命中
+/// `path_contains` 时经中继访问，其余路径仍直连 GitHub。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginRelayConfig {
+    #[serde(default)]
+    pub prefix: String,
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    #[serde(default)]
+    pub path_hosts: Vec<String>,
+    #[serde(default)]
+    pub path_contains: Vec<String>,
 }
 
 fn default_theme() -> String {
@@ -208,14 +236,19 @@ impl AppConfig {
     }
 
     pub fn matches_proxy_host(&self, host: &str) -> bool {
-        let candidate = host.to_ascii_lowercase();
-        self.proxy_domains.iter().any(|pattern| {
-            let pattern = pattern.to_ascii_lowercase();
-            if let Some(suffix) = pattern.strip_prefix("*.") {
-                return candidate.ends_with(&format!(".{suffix}"));
-            }
-            candidate == pattern
-        })
+        matches_domain_patterns(&self.proxy_domains, host)
+    }
+
+    /// 插件域名是否允许在没有 ECH 配置时回退普通 TLS。
+    pub fn allows_optional_ech(&self, host: &str) -> bool {
+        matches_domain_patterns(&self.plugin_optional_ech_domains, host)
+    }
+
+    /// 将请求映射为插件配置的上游中继地址。
+    pub fn relay_target_url(&self, host: &str, path_and_query: &str) -> Option<String> {
+        self.plugin_relay
+            .as_ref()
+            .and_then(|relay| relay.target_url(host, path_and_query))
     }
 
     pub fn find_dns_host_override(&self, host: &str) -> Option<&str> {
@@ -254,10 +287,45 @@ impl AppConfig {
     }
 }
 
+impl PluginRelayConfig {
+    /// 根据请求 Host 与路径决定是否走中继，返回完整中继 URL。
+    pub fn target_url(&self, host: &str, path_and_query: &str) -> Option<String> {
+        let prefix = self.prefix.trim().trim_end_matches('/');
+        if prefix.is_empty() {
+            return None;
+        }
+
+        let relay_all = matches_domain_patterns(&self.hosts, host);
+        let relay_path = if relay_all {
+            true
+        } else if matches_domain_patterns(&self.path_hosts, host) {
+            let path = path_and_query.split('?').next().unwrap_or(path_and_query);
+            self.path_contains
+                .iter()
+                .any(|fragment| !fragment.is_empty() && path.contains(fragment))
+        } else {
+            false
+        };
+
+        relay_path.then(|| format!("{prefix}/https://{host}{path_and_query}"))
+    }
+}
+
+fn matches_domain_patterns(patterns: &[String], host: &str) -> bool {
+    let candidate = host.to_ascii_lowercase();
+    patterns.iter().any(|pattern| {
+        let pattern = pattern.to_ascii_lowercase();
+        if let Some(suffix) = pattern.strip_prefix("*.") {
+            return candidate.ends_with(&format!(".{suffix}"));
+        }
+        candidate == pattern
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        AppConfig, CONFIG_SCHEMA_VERSION, DEFAULT_APP_CONFIG, backup_config_path,
+        AppConfig, CONFIG_SCHEMA_VERSION, DEFAULT_APP_CONFIG, PluginRelayConfig, backup_config_path,
         version_marker_path,
     };
     use std::path::Path;
@@ -398,6 +466,72 @@ server_common_name = "linux.do"
 
         cleanup_test_dir(&root);
     }
+    #[test]
+    fn optional_ech_domains_match_exact_and_wildcard() {
+        let mut config = AppConfig::default();
+        config.plugin_optional_ech_domains = vec![
+            "github.com".to_string(),
+            "*.githubusercontent.com".to_string(),
+        ];
+
+        assert!(config.allows_optional_ech("github.com"));
+        assert!(config.allows_optional_ech("raw.githubusercontent.com"));
+        assert!(!config.allows_optional_ech("linux.do"));
+    }
+
+    #[test]
+    fn plugin_relay_rewrites_only_configured_hosts_and_paths() {
+        let mut config = AppConfig::default();
+        config.plugin_relay = Some(PluginRelayConfig {
+            prefix: "https://gh-proxy.com/".to_string(),
+            hosts: vec!["raw.githubusercontent.com".to_string()],
+            path_hosts: vec!["github.com".to_string()],
+            path_contains: vec![
+                "/releases/download/".to_string(),
+                "/info/refs".to_string(),
+                "/git-upload-pack".to_string(),
+            ],
+        });
+
+        assert_eq!(
+            config.relay_target_url(
+                "raw.githubusercontent.com",
+                "/github/gitignore/main/Rust.gitignore"
+            ),
+            Some(
+                "https://gh-proxy.com/https://raw.githubusercontent.com/github/gitignore/main/Rust.gitignore"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            config.relay_target_url("github.com", "/cli/cli/releases/download/v1/gh.msi"),
+            Some("https://gh-proxy.com/https://github.com/cli/cli/releases/download/v1/gh.msi".to_string())
+        );
+        assert_eq!(
+            config.relay_target_url("github.com", "/octocat/Hello-World.git/info/refs"),
+            Some(
+                "https://gh-proxy.com/https://github.com/octocat/Hello-World.git/info/refs"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            config.relay_target_url("github.com", "/octocat/Hello-World.git/git-upload-pack"),
+            Some(
+                "https://gh-proxy.com/https://github.com/octocat/Hello-World.git/git-upload-pack"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            config.relay_target_url("github.com", "/octocat/Hello-World.git/git-receive-pack"),
+            None
+        );
+        assert_eq!(
+            config.relay_target_url("github.com", "/cli/cli"),
+            None
+        );
+        assert_eq!(config.relay_target_url("linux.do", "/"), None);
+    }
+
     #[test]
     fn load_or_create_writes_marker_on_fresh_install() {
         let root = create_test_dir("fresh-install");

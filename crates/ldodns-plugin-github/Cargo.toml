@@ -1,0 +1,13 @@
+[package]
+name = "ldodns-plugin-github"
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+name = "ldodns_plugin_github"
+crate-type = ["cdylib"]
+
+[lints]
+workspace = true
+
+[dependencies]

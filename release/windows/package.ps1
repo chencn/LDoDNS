@@ -14,10 +14,14 @@ $bundle = "$release/bundle"
 $stage = "$bundle/stage"
 $stem = "LDoDNS-$version-windows-x64"
 New-Item -ItemType Directory -Force $stage, "$bundle/nsis", "$bundle/updates" | Out-Null
-foreach ($name in @('ldodns.exe')) {
+foreach ($name in @('ldodns.exe', 'ldodns_plugin_github.dll')) {
     if (-not (Test-Path "$release/$name")) { throw "missing $name" }
-    Copy-Item "$release/$name" "$stage/$name" -Force
 }
+Copy-Item "$release/ldodns.exe" "$stage/ldodns.exe" -Force
+$pluginStage = "$stage/plugins/github-acceleration"
+New-Item -ItemType Directory -Force $pluginStage | Out-Null
+Copy-Item "$release/ldodns_plugin_github.dll" "$pluginStage/ldodns_plugin_github.dll" -Force
+Copy-Item "$root/plugins/github-acceleration/plugin.json" "$pluginStage/plugin.json" -Force
 Copy-Item "$root/assets/icons/ldodns.ico" "$stage/ldodns.ico" -Force
 [IO.File]::WriteAllText("$stage/ldodns-installation", "nsis`n")
 $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"

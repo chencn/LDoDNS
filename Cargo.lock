@@ -1788,6 +1788,7 @@ dependencies = [
  "cpui-desktop",
  "ldodns-core",
  "ldodns-platform",
+ "ldodns-plugin",
  "ldodns-service",
  "ldodns-update",
  "ldodns-version",
@@ -1820,6 +1821,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ldodns-plugin"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "ldodns-core",
+ "serde",
+ "serde_json",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "ldodns-plugin-github"
+version = "0.0.0"
+
+[[package]]
 name = "ldodns-proxy"
 version = "0.0.0"
 dependencies = [
@@ -1847,6 +1863,7 @@ dependencies = [
  "anyhow",
  "ldodns-core",
  "ldodns-platform",
+ "ldodns-plugin",
  "ldodns-proxy",
  "tokio",
 ]

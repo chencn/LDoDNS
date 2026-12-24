@@ -1,0 +1,9 @@
+{
+  "id": "github-acceleration",
+  "name": "GitHub 下载加速",
+  "version": "1.0.3",
+  "description": "实验性：通过 gh-proxy 加速 Release、Raw、Archive、Gist 文件下载与 git clone。",
+  "experimental": true,
+  "api": 1,
+  "library": "ldodns_plugin_github.dll"
+}

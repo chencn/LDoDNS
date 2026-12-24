@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use tokio::sync::watch;
 
 use ldodns_core::certs::{ensure_bundle, load_bundle};
@@ -37,6 +37,7 @@ use ldodns_platform::{
     flush_dns_cache, install_ca, is_current_executable_process, spawn_detached, terminate_process,
     terminate_process_force, uninstall_ca,
 };
+use ldodns_plugin::apply_enabled_default;
 use ldodns_proxy::run_proxy;
 
 fn ensure_elevated(config: &AppConfig, for_setup: bool) -> Result<()> {
@@ -49,6 +50,20 @@ fn ensure_loopback_alias(_config: &AppConfig) -> Result<()> {
 
 fn remove_loopback_alias(_config: &AppConfig) -> Result<()> {
     ldodns_platform::remove_loopback_alias()
+}
+
+/// 读取配置并仅在插件实际启用时加载插件 DLL，合并其加速策略。
+fn load_effective_config(paths: &AppPaths) -> Result<AppConfig> {
+    let mut config = AppConfig::load_or_create(&paths.config_path)?;
+    let loaded = apply_enabled_default(&mut config).context("加载已启用插件失败")?;
+    if !loaded.is_empty() {
+        log_info(
+            paths,
+            "plugins",
+            &format!("已加载插件：{}", loaded.join("、")),
+        );
+    }
+    Ok(config)
 }
 
 pub fn resolve_paths(config_override: Option<PathBuf>) -> Result<AppPaths> {
@@ -69,7 +84,7 @@ pub fn setup(config_path: Option<PathBuf>) -> Result<()> {
     log_info(&paths, "setup", "开始准备系统加速环境");
     let result = (|| -> Result<()> {
         let _ = AppConfig::migrate_config_if_needed(&paths.config_path)?;
-        let config = AppConfig::load_or_create(&paths.config_path)?;
+        let config = load_effective_config(&paths)?;
         ensure_elevated(&config, true)?;
         ensure_loopback_alias(&config)?;
         let bundle = ensure_bundle(&config, &paths.cert_dir)?;
@@ -91,7 +106,7 @@ pub fn prepare_certificate(config_path: Option<PathBuf>) -> Result<()> {
     log_info(&paths, "prepare-cert", "开始准备根证书");
     let result = (|| -> Result<()> {
         let _ = AppConfig::migrate_config_if_needed(&paths.config_path)?;
-        let config = AppConfig::load_or_create(&paths.config_path)?;
+        let config = load_effective_config(&paths)?;
         let bundle = ensure_bundle(&config, &paths.cert_dir)?;
         install_ca(&bundle.ca_cert_path, &config.ca_common_name)?;
         Ok(())
@@ -115,7 +130,7 @@ pub async fn run_foreground(config_path: Option<PathBuf>, with_setup: bool) -> R
         },
     );
     let _ = AppConfig::migrate_config_if_needed(&paths.config_path)?;
-    let config = AppConfig::load_or_create(&paths.config_path)?;
+    let config = load_effective_config(&paths)?;
     ensure_elevated(&config, with_setup)?;
     ensure_loopback_alias(&config)?;
     let bundle = if with_setup {
@@ -164,7 +179,7 @@ pub fn helper_start(config_path: Option<PathBuf>) -> Result<()> {
     let paths = resolve_paths(config_path)?;
     log_info(&paths, "helper-start", "收到启动请求，开始准备加速环境");
     let _ = AppConfig::migrate_config_if_needed(&paths.config_path)?;
-    let config = AppConfig::load_or_create(&paths.config_path)?;
+    let config = load_effective_config(&paths)?;
     let start_result = (|| -> Result<()> {
         ensure_elevated(&config, true)?;
         ensure_loopback_alias(&config)?;
@@ -357,7 +372,7 @@ pub fn apply_hosts_only(config_path: Option<PathBuf>) -> Result<()> {
     let paths = resolve_paths(config_path)?;
     log_info(&paths, "apply-hosts", "开始应用 hosts 接管规则");
     let result = (|| -> Result<()> {
-        let config = AppConfig::load_or_create(&paths.config_path)?;
+        let config = load_effective_config(&paths)?;
         ensure_elevated(&config, true)?;
         ensure_loopback_alias(&config)?;
         apply_hosts(&config, &paths)?;

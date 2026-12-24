@@ -52,6 +52,8 @@ winresource = "0.1"
 ldodns-app = { path = "crates/ldodns-app" }
 ldodns-core = { path = "crates/ldodns-core" }
 ldodns-platform = { path = "crates/ldodns-platform" }
+ldodns-plugin = { path = "crates/ldodns-plugin" }
+ldodns-plugin-github = { path = "crates/ldodns-plugin-github" }
 ldodns-proxy = { path = "crates/ldodns-proxy" }
 ldodns-service = { path = "crates/ldodns-service" }
 ldodns-update = { path = "crates/ldodns-update" }
@@ -105,4 +107,5 @@ opt-level = 2
 
 [profile.release.package.hyper]
 opt-level = 2
+
 
